@@ -9,6 +9,7 @@ mod runner;
 mod sensors;
 mod server;
 mod stream;
+mod thinking;
 mod workload;
 
 use anyhow::{Result, ensure};
@@ -82,6 +83,9 @@ enum Command {
         /// Save visible replies in local JSON and HTML reports. Replies may contain private data.
         #[arg(long)]
         save_responses: bool,
+        /// Matching local tokenizer.json for visible counts and reasoning estimates.
+        #[arg(long)]
+        tokenizer: Option<PathBuf>,
         #[arg(long)]
         model: Option<String>,
         /// API base including the version path, e.g. http://127.0.0.1:8000/v1.
@@ -124,6 +128,7 @@ async fn main() -> Result<()> {
             max_output_tokens,
             thinking,
             save_responses,
+            tokenizer,
             model,
             base_url,
         } => {
@@ -165,6 +170,17 @@ async fn main() -> Result<()> {
             if list_models {
                 return runner::list_models(&cfg, &url).await;
             }
+            let counter = if let Some(path) = tokenizer {
+                ensure!(
+                    fs::metadata(&path)?.len() <= 64 * 1024 * 1024,
+                    "Tokenizer exceeds 64 MiB"
+                );
+                let counter = workload::Counter::parse(&fs::read(path)?)?;
+                println!("Using local tokenizer for visible tokens and reasoning estimates");
+                counter
+            } else {
+                workload::Counter::default()
+            };
             let prompts = cfg.prompts()?;
             cfg.describe();
             println!("POST {url}");
@@ -181,7 +197,7 @@ async fn main() -> Result<()> {
                 output::prepare(path)?;
             }
             let report = tokio::select! {
-                result = runner::run(&cfg,url,&prompts) => result?,
+                result = runner::run(&cfg,url,&prompts,&counter) => result?,
                 _ = tokio::signal::ctrl_c() => anyhow::bail!("cancelled, no report written"),
             };
             let data = serde_json::to_string(&report)?;

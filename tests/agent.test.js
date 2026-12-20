@@ -456,6 +456,8 @@ test('thinking and response capture reach the provider and local report separate
   assert.equal(job.summary.ttfb_ms.p50, view.ttfb.p50)
   assert.equal(job.groups[0].p95_ttfb_ms, view.ttfb.p95)
   assert.equal(job.summary.byte_to_text_ms.p50, view.byteToText.p50)
+  assert.equal(job.summary.estimated_reasoning_tokens, null)
+  assert.equal(job.summary.reasoning_window_ms, null)
   assert.equal(job.summary.ttft_ms.p50, view.ttft.p50)
 })
 

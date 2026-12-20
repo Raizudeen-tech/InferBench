@@ -90,6 +90,9 @@ impl Decoder {
         // prompt in usage. Never divide the full cached context by prompt_ms.
         let timing = &message["timings"];
         if timing.is_object() {
+            if let Some(ms) = timing["reasoning_ms"].as_f64().filter(|v| *v >= 0.) {
+                r.reasoning_ms = Some(ms);
+            }
             let n = timing["prompt_n"]
                 .as_u64()
                 .and_then(|v| u32::try_from(v).ok());
@@ -109,6 +112,8 @@ impl Decoder {
         }
         let has_usage = message["usage"].is_object();
         if has_usage {
+            r.stream_metadata.usage(&message["usage"]);
+            r.read_reasoning(&message["usage"]);
             self.usage = Some(message["usage"].take());
         }
         let Some(choices) = message["choices"].as_array() else {
@@ -144,6 +149,7 @@ impl Decoder {
             } else {
                 &choice["delta"]
             };
+            r.stream_metadata.delta(delta, r.first_ms.is_none());
             let parts = delta["content"].as_array();
             let reasoning = [
                 "reasoning",
@@ -162,10 +168,14 @@ impl Decoder {
                     .any(|v| matches!(v["type"].as_str(), Some("reasoning" | "thinking")))
             });
             r.reasoning_events += usize::from(reasoning);
-            self.hidden_text |= reasoning
-                || ["tool_calls", "function_call"]
-                    .iter()
-                    .any(|&field| !delta[field].is_null() && delta[field] != "");
+            if reasoning {
+                r.stream_metadata.first_reasoning_ms.get_or_insert(at);
+                r.stream_metadata.reasoning_after_text |= r.first_ms.is_some();
+            }
+            r.stream_metadata.tools |= ["tool_calls", "function_call"]
+                .iter()
+                .any(|&field| crate::thinking::StreamMetadata::populated(&delta[field]));
+            self.hidden_text |= reasoning || r.stream_metadata.tools;
             let text: Cow<'_, str> = if let Some(parts) = parts {
                 // Only explicitly visible text parts belong in TTFT, tokenization or exports.
                 Cow::Owned(
@@ -230,8 +240,9 @@ impl Decoder {
             });
         r.completion_tokens =
             count(&usage["completion_tokens"]).or_else(|| count(&usage["output_tokens"]));
-        r.reasoning_tokens = count(&usage["completion_tokens_details"]["reasoning_tokens"])
-            .or_else(|| count(&usage["output_tokens_details"]["reasoning_tokens"]));
+        if r.stream_metadata.tools {
+            return;
+        }
         if r.first_ms.is_none() || (self.hidden_text && r.reasoning_tokens.is_none()) {
             return;
         }
@@ -294,8 +305,24 @@ impl Decoder {
                 let ms = |k: &str| m[k].as_f64().map(|x| x / 1e6);
                 r.input_tokens = num("prompt_eval_count");
                 r.completion_tokens = num("eval_count");
-                if !self.hidden_text && r.first_ms.is_some() {
-                    r.output_tokens = r.completion_tokens.filter(|&n| n > 0);
+                for key in [
+                    "prompt_eval_count",
+                    "eval_count",
+                    "prompt_eval_cached_count",
+                ] {
+                    if m.get(key).is_some() {
+                        r.stream_metadata.usage_fields.insert(key);
+                    }
+                }
+                r.read_reasoning(&m);
+                if (!self.hidden_text || r.reasoning_tokens.is_some())
+                    && !r.stream_metadata.tools
+                    && r.first_ms.is_some()
+                {
+                    r.output_tokens = r
+                        .completion_tokens
+                        .and_then(|n| n.checked_sub(r.reasoning_tokens.unwrap_or(0)))
+                        .filter(|&n| n > 0);
                 }
                 r.cached_tokens = num("prompt_eval_cached_count")
                     .filter(|&c| r.input_tokens.is_some_and(|n| c <= n));
@@ -325,6 +352,87 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn measures_provider_reasoning_separately_from_stream_window() {
+        let mut d = Decoder::default();
+        let mut r = Request {
+            status: "ok",
+            ..Default::default()
+        };
+        d.push(
+            b"data: {\"choices\":[{\"delta\":{\"thinking\":\"private\"}}]}\n\n",
+            100.,
+            &mut r,
+        )
+        .unwrap();
+        d.push(b"data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}],\"usage\":{\"reasoning_tokens\":12,\"completion_tokens\":15},\"timings\":{\"reasoning_ms\":200}}\n\ndata: [DONE]\n\n",400.,&mut r).unwrap();
+        r.finish_thinking(Some(1));
+        assert_eq!(r.reasoning_tokens, Some(12));
+        assert_eq!(r.output_tokens, Some(3));
+        assert_eq!(r.reasoning_window_ms, Some(300.));
+        assert_eq!(r.reasoning_tokens_per_second, Some(60.));
+        assert!(r.estimated_reasoning_tokens.is_none());
+        assert!(r.estimated_reasoning_tokens_per_second.is_none());
+    }
+
+    #[test]
+    fn empty_events_do_not_establish_thinking_and_zero_is_reported() {
+        for count in [serde_json::Value::Null, serde_json::json!(0)] {
+            let mut d = Decoder::default();
+            let mut r = Request {
+                status: "ok",
+                ..Default::default()
+            };
+            d.push(b"data: {\"choices\":[{\"delta\":{}}]}\n\n", 10., &mut r)
+                .unwrap();
+            let blank = serde_json::json!({"choices":[{"delta":{"role":null,"content":"","tool_calls":[]}}]});
+            d.push(format!("data: {blank}\n\n").as_bytes(), 25., &mut r)
+                .unwrap();
+            let data = serde_json::json!({"choices":[{"delta":{"content":"answer"}}],
+                "usage":{"completion_tokens":10,"thinking_tokens":count}});
+            d.push(
+                format!("data: {data}\n\ndata: [DONE]\n\n").as_bytes(),
+                500.,
+                &mut r,
+            )
+            .unwrap();
+            r.finish_thinking(Some(2));
+            assert_eq!(r.stream_metadata.empty_deltas_before_text, 2);
+            assert!(!r.stream_metadata.tools);
+            assert_eq!(r.reasoning_tokens, count.as_u64().map(|n| n as u32));
+            assert!(r.estimated_reasoning_tokens.is_none());
+            assert!(r.reasoning_window_ms.is_none());
+            assert!(r.estimated_reasoning_tokens_per_second.is_none());
+        }
+    }
+
+    #[test]
+    fn estimates_require_consistent_counts_and_unambiguous_content() {
+        for (usage, visible, tools, after) in [
+            (Some(5), None, false, false),
+            (None, Some(1), false, false),
+            (Some(1), Some(3), false, false),
+            (Some(7), Some(1), true, false),
+            (Some(7), Some(1), false, true),
+        ] {
+            let mut r = Request {
+                status: "ok",
+                reasoning_events: 1,
+                completion_tokens: usage,
+                first_ms: Some(101.),
+                ..Default::default()
+            };
+            r.stream_metadata.first_reasoning_ms = Some(10.);
+            r.stream_metadata.tools = tools;
+            r.stream_metadata.reasoning_after_text = after;
+            r.finish_thinking(visible);
+            if !after {
+                assert_eq!(r.estimated_reasoning_tokens, None);
+            }
+            assert_eq!(r.estimated_reasoning_tokens_per_second, None);
+        }
+    }
+
     #[test]
     fn visible_clock_skips_roles_reasoning_and_leading_whitespace() {
         let mut d = Decoder {

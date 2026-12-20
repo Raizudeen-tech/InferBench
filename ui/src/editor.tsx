@@ -642,7 +642,7 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
                   )}
                   <Field
                     label="Content token counter"
-                    hint="Provider totals include chat formatting"
+                    hint="Use a matching tokenizer to estimate missing thinking counts when reasoning events are present."
                   >
                     <Select
                       value={p.tokenizer}

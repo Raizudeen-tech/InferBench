@@ -772,6 +772,20 @@ button.issue-link svg {
   font-size: 19px;
   font-variant-numeric: tabular-nums;
 }
+.thinking-metrics {
+  border-top: 1px solid var(--line);
+  padding: 14px 0;
+}
+.thinking-metrics details {
+  margin-top: 10px;
+  font-size: 13px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.thinking-metrics summary {
+  cursor: pointer;
+  font-weight: 600;
+}
 .model-response {
   border-top: 1px solid var(--line);
   padding-top: 14px;

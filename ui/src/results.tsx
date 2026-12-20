@@ -236,6 +236,56 @@ function ModelResponse({ row }: { row: Row }) {
   )
 }
 
+function ThinkingMetrics({ rows, single = false }: { rows: Row[]; single?: boolean }) {
+  const row = single ? rows[0] : undefined
+  const meta = row?.stream_metadata
+  const fields = (values: unknown) =>
+    Array.isArray(values) && values.length ? values.join(', ') : 'None observed'
+  const metric = (key: string, label: string, source: string, unit = '') => {
+    const d = dist(rows, key)
+    return (
+      <div>
+        <small>{label}</small>
+        <strong>{d.count ? num(d.p50) + unit : '—'}</strong>
+        <small>{d.count ? source + (single ? '' : ' · ' + d.count + ' samples') : 'Unavailable'}</small>
+      </div>
+    )
+  }
+  const hasEstimate = rows.some((a) => Number.isFinite(a.estimated_reasoning_tokens))
+  const providerTime = rows.some((a) => Number.isFinite(a.reasoning_ms))
+  const providerRate = rows.some((a) => Number.isFinite(a.reasoning_tokens_per_second))
+  return (
+    <section className="thinking-metrics">
+      <h3>{single ? 'Thinking' : 'Thinking · P50 per successful reply'}</h3>
+      <div className="request-timing">
+        {metric('reasoning_tokens', 'Thinking tokens', 'Measured · provider')}
+        {hasEstimate && metric('estimated_reasoning_tokens', 'Thinking tokens', 'Estimated · tokenizer')}
+        {providerTime && metric('reasoning_ms', 'Thinking time', 'Measured · provider', ' ms')}
+        {metric('reasoning_window_ms', 'Reasoning to answer', 'Measured · stream', ' ms')}
+        {providerRate && metric('reasoning_tokens_per_second', 'Thinking tok/s', 'Measured · provider')}
+        {(!providerRate || rows.some((a) => a.estimated_reasoning_tokens_per_second != null)) &&
+          metric('estimated_reasoning_tokens_per_second', 'Thinking tok/s', 'Estimated')}
+        {metric('reasoning_events', 'Reasoning events', 'Measured · stream')}
+      </div>
+      <small>
+        {hasEstimate && 'Estimated tokens subtract locally tokenized answer text from completion usage. Formatting can affect this count. '}
+        {row && row.reasoning_tokens == null && !hasEstimate && 'The provider supplied no recognized thinking count. '}
+        {row && row.reasoning_events > 0 && row.reasoning_tokens == null && !hasEstimate &&
+          'Estimation needs a matching tokenizer and completion usage on a successful text reply. '}
+        The stream interval starts at the first explicit reasoning event and ends at the first visible answer.
+        Empty events and time before the answer alone cannot establish thinking time.
+      </small>
+      {meta && <details>
+        <summary>Stream diagnostics</summary>
+        <div>Empty deltas before text · {num(meta.empty_deltas_before_text)}</div>
+        <div>Recognized reply fields · {fields(meta.delta_fields)}</div>
+        <div>Recognized usage fields · {fields(meta.usage_fields)}</div>
+        {meta.other_fields && <div>Additional fields were omitted for privacy.</div>}
+      </details>}
+    </section>
+  )
+}
+
 function RequestTiming({ row }: { row: Row }) {
   return (
     <div className="request-timing">
@@ -539,6 +589,7 @@ function Requests({ run, initial }: { run: Run; initial: string }) {
               </button>
             </div>
             <RequestTiming row={selected} />
+            <ThinkingMetrics rows={[selected]} single />
             <ModelResponse row={selected} />
             {selected.target_output != null && (
               <div className="note">
@@ -583,7 +634,7 @@ function Requests({ run, initial }: { run: Run; initial: string }) {
                 <p>{cause(selected)[1]}</p>
               </section>
             )}
-            {Object.entries(selected).filter(([k]) => !['response', 'response_truncated'].includes(k)).map(([k, v]) => (
+            {Object.entries(selected).filter(([k]) => !['response', 'response_truncated', 'stream_metadata'].includes(k)).map(([k, v]) => (
               <div className="pair" key={k}>
                 <small>{k.replaceAll('_', ' ')}</small>
                 <b>{typeof v === 'object' && v ? JSON.stringify(v) : String(v ?? '—')}</b>
@@ -893,6 +944,7 @@ function Performance({ r }: { r: Run }) {
         {s.r.length === 1 ? (
           <>
             <RequestTiming row={s.r[0]} />
+            <ThinkingMetrics rows={s.r} single />
             {typeof s.r[0].response === 'string' && <ModelResponse row={s.r[0]} />}
           </>
         ) : (
@@ -903,6 +955,7 @@ function Performance({ r }: { r: Run }) {
             <div><small>Paired samples</small><strong>{s.byteToText.count} / {s.ok.length}</strong></div>
           </div>
         )}
+        {s.r.length > 1 && <ThinkingMetrics rows={s.ok} />}
         <small>Both clocks start at dispatch. The first byte may carry metadata. The first visible token requires streamed answer text.
           {s.r.length > 1 && s.r.some((row) => row.response) && ' Open Requests to read individual replies.'}</small>
       </section>

@@ -288,16 +288,30 @@ async fn phase(
     bodies: Vec<Vec<u8>>,
     level: usize,
     save_for: Option<usize>,
+    counter: &crate::workload::Counter,
 ) -> Vec<Request> {
     let origin = Instant::now();
     let mut requests = stream::iter(bodies)
         .map(|body| async move {
-            let mut r =
-                measure_mode(client, url, body, origin, false, true, save_for.is_some()).await;
+            let mut r = measure_mode(
+                client,
+                url,
+                body,
+                origin,
+                false,
+                true,
+                save_for.is_some() || counter.0.is_some(),
+            )
+            .await;
+            let exact = counter.exact(&r.text);
+            r.finish_thinking(exact);
+            if r.status == "ok" && r.output_tokens.is_none() && !r.stream_metadata.tools {
+                r.output_tokens = exact.and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
+            }
             if let Some(attempts) = save_for {
                 r.save_response(attempts);
-                r.text = String::new();
             }
+            r.text = String::new();
             r
         })
         .buffer_unordered(level)
@@ -307,7 +321,12 @@ async fn phase(
     requests
 }
 
-pub async fn run<'a>(cfg: &'a Config, url: Url, prompts: &[String]) -> Result<Report<'a>> {
+pub async fn run<'a>(
+    cfg: &'a Config,
+    url: Url,
+    prompts: &[String],
+    counter: &crate::workload::Counter,
+) -> Result<Report<'a>> {
     let client = client(cfg)?;
     let load = &cfg.load;
     let mut steps = Vec::new();
@@ -334,7 +353,7 @@ pub async fn run<'a>(cfg: &'a Config, url: Url, prompts: &[String]) -> Result<Re
             warm.len(),
             jobs.len()
         );
-        let warmup = phase(&client, &url, warm, level, None).await;
+        let warmup = phase(&client, &url, warm, level, None, &Default::default()).await;
         if let Some(r) = warmup.iter().find(|r| r.status != "ok") {
             explain_failure(r, cfg);
             eprintln!(
@@ -350,7 +369,7 @@ pub async fn run<'a>(cfg: &'a Config, url: Url, prompts: &[String]) -> Result<Re
             .workload
             .save_responses
             .then_some(load.levels.len() * load.requests_per_level);
-        let requests = phase(&client, &url, jobs, level, save_for).await;
+        let requests = phase(&client, &url, jobs, level, save_for, counter).await;
         counts |= requests
             .iter()
             .any(|r| r.input_tokens.is_some() || r.output_tokens.is_some());
@@ -376,7 +395,13 @@ pub async fn run<'a>(cfg: &'a Config, url: Url, prompts: &[String]) -> Result<Re
     Ok(Report {
         schema_version: 1,
         source: "measured",
-        token_source: if counts { "provider" } else { "unknown" },
+        token_source: if counter.0.is_some() {
+            "tokenizer"
+        } else if counts {
+            "provider"
+        } else {
+            "unknown"
+        },
         model: &cfg.target.model,
         workload: &cfg.name,
         seed: cfg.seed,

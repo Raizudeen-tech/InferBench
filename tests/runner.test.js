@@ -36,6 +36,16 @@ test("CLI to dashboard against a local streaming fixture", async t => {
     if (payload.model === "429") return res.writeHead(429).end("rejected");
     if (payload.model === "500") return res.writeHead(500).end("failed");
     res.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (payload.model === "metadata-only") {
+      res.write('data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n');
+      res.write('data: {"choices":[{"delta":{"role":null,"content":null,"tool_calls":null}}]}\n\n'.repeat(12));
+      return res.end('data: {"choices":[{"delta":{"content":"two words"},"finish_reason":"stop"}],"usage":{"completion_tokens":9}}\n\n');
+    }
+    if (payload.model === "thinking-fixture") {
+      res.write('data: {"choices":[{"delta":{"reasoning_content":"hidden","private-key":"sensitive"}}]}\n\n');
+      await pause(40);
+      return res.end('data: {"choices":[{"delta":{"content":"two words"},"finish_reason":"stop"}],"usage":{"completion_tokens":9,"private-field":42}}\n\n');
+    }
     if (payload.model === "fixture-model") {
       return res.end('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n' +
         'data: {"choices":[],"usage":{"completion_tokens":1,"prompt_tokens":2}}\n\n');
@@ -202,4 +212,36 @@ test("CLI to dashboard against a local streaming fixture", async t => {
   assert.equal(display.rows[0].response, row.response);
   assert.equal(display.rows[0].byte_to_text_ms, stepWithText.summary.byte_to_text_ms.p50);
   assert.equal(report.steps[0].requests[0].response, undefined);
+  const tokenizer = filename("tokenizer.json");
+  fs.writeFileSync(tokenizer, JSON.stringify({
+    version: "1.0", pre_tokenizer: { type: "Whitespace" },
+    model: { type: "WordLevel", vocab: {"[UNK]":0, two:1, words:2}, unk_token: "[UNK]" },
+  }));
+  await run(...args, "--smoke", "--model", "thinking-fixture", "--tokenizer", tokenizer,
+    "--out", filename("estimated.json"), "--csv", filename("estimated.csv"));
+  const text = read("estimated.json");
+  assert.doesNotMatch(text, /hidden|private-key|private-field|sensitive|two words|tokenizer\.json/);
+  const estimated = JSON.parse(text);
+  const sample = imported(estimated, {}).rows[0];
+  assert.equal(sample.output_tokens, 2);
+  assert.equal(sample.reasoning_tokens, null);
+  assert.equal(sample.estimated_reasoning_tokens, 7);
+  assert.equal(sample.reasoning_tokens_per_second, null);
+  assert.ok(sample.reasoning_window_ms > 0);
+  assert.equal(sample.estimated_reasoning_tokens_per_second, 7000 / sample.reasoning_window_ms);
+  assert.equal(sample.stream_metadata.other_fields, true);
+  assert.deepEqual(sample.stream_metadata.delta_fields, ["content", "reasoning_content"]);
+  assert.equal(estimated.steps[0].summary.estimated_reasoning_tokens.p50, 7);
+  assert.match(read("estimated.csv"), /estimated_reasoning_tokens/);
+  assert.equal(row.estimated_reasoning_tokens, null);
+  assert.equal(row.reasoning_window_ms, null);
+  await run(...args, "--smoke", "--model", "metadata-only", "--tokenizer", tokenizer,
+    "--out", filename("metadata.json"));
+  const metadata = JSON.parse(read("metadata.json")).steps[0].requests[0];
+  assert.equal(metadata.events_before_text, 13);
+  assert.equal(metadata.stream_metadata.empty_deltas_before_text, 12);
+  assert.equal(metadata.reasoning_events, 0);
+  assert.equal(metadata.reasoning_tokens, null);
+  assert.equal(metadata.estimated_reasoning_tokens, null);
+  assert.equal(metadata.estimated_reasoning_tokens_per_second, null);
 });

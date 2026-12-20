@@ -215,6 +215,7 @@ impl Job {
                     || r.error == Some("connect"))
                 && !self.halted();
             let exact = self.counter.exact(&r.text);
+            r.finish_thinking(exact);
             let visible = exact.unwrap_or_else(|| r.text.chars().count().div_ceil(4));
             let output_source = if r.output_tokens.is_some() {
                 "provider"

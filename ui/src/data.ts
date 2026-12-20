@@ -603,9 +603,10 @@ export async function save(r: Run, format: string) {
   const data = reportJson(r)
   if (format === 'json') return download(name, data, 'application/json')
   if (format === 'csv') {
-    const flat = r.rows.map(({ cost, clockOffset, response, ...a }) => ({
+    const flat = r.rows.map(({ cost, clockOffset, response, stream_metadata, ...a }) => ({
       ...a,
       byte_to_text_ms: byteToText(a),
+      empty_deltas_before_text: stream_metadata?.empty_deltas_before_text,
       ...Object.fromEntries(Object.entries(cost || {}).map(([k, v]) => ['cost_' + k, v])),
     })) as Row[]
     const fields = [...new Set(flat.flatMap(Object.keys))]

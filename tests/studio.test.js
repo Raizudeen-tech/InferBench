@@ -29,6 +29,11 @@ test('Studio runner, accounting and persistence', { timeout: 60000 }, async (t) 
         'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":4764}}\n\n',
       )
     }
+    if (b.model === 'estimate') {
+      res.write('data: {"choices":[{"delta":{"thinking":"private reasoning"}}]}\n\n')
+      await delay(30)
+      return res.end('data: {"choices":[{"delta":{"content":"two words"},"finish_reason":"stop"}],"usage":{"completion_tokens":10}}\n\n')
+    }
     if (b.model === 'gateway') {
       res.write('data: {"choices":[{"delta":{"reasoning":"private reasoning"}}]}\n\n')
       return res.end(
@@ -316,6 +321,14 @@ test('Studio runner, accounting and persistence', { timeout: 60000 }, async (t) 
     pre_tokenizer: { type: 'Whitespace' },
     model: { type: 'WordLevel', vocab: { '[UNK]': 0 }, unk_token: '[UNK]' },
   })
+  const estimate = await run({ model: 'estimate', tokenizer, requests: 1, save_responses: true })
+  const sample = estimate.rows[0]
+  assert.equal(sample.reasoning_tokens, null)
+  assert.equal(sample.estimated_reasoning_tokens, 8)
+  assert.equal(sample.output_tokens, 2)
+  assert.equal(sample.response, 'two words')
+  assert.doesNotMatch(JSON.stringify(sample), /private reasoning/)
+  assert.equal(sample.cost?.reasoning ?? 0, 0)
   const local = await run({ model: 'no-usage', tokenizer, target_output: 2 })
   assert.equal(local.rows[0].output_source, 'tokenizer')
   assert.equal(local.rows[0].output_tokens, 2)
@@ -336,7 +349,8 @@ test('Studio runner, accounting and persistence', { timeout: 60000 }, async (t) 
   await api('preset', sized)
   url = await spawnStudio()
   const info = await api('bootstrap')
-  assert.equal(info.history.length, 19)
+  assert.equal(info.history.length, 20)
+  assert.equal((await api('report/' + estimate.id)).rows[0].estimated_reasoning_tokens, 8)
   assert.equal(info.presets[0].target_output, 6)
   assert.equal((await api('report/' + short.id)).rows[0].target_met, false)
   assert.equal(info.presets[0].redacted, true)
@@ -362,6 +376,8 @@ test('Studio runner, accounting and persistence', { timeout: 60000 }, async (t) 
     assert.equal(row.cap, null)
     assert.equal(row.reasoning_events, 1)
     assert.equal(row.reasoning_tokens, 1499)
+    assert.equal(row.estimated_reasoning_tokens, null)
+    assert.ok(row.stream_metadata.usage_fields.includes('completion_tokens_details.reasoning_tokens'))
     assert.equal(row.output_tokens, 1)
     assert.equal(row.content_events, 1)
   }

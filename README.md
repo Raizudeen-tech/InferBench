@@ -195,6 +195,16 @@ Enable **Save model responses** to keep visible replies without opting into prom
 
 **First byte** measures time from dispatch to the first HTTP body data. **First visible token** measures time from dispatch to the first streamed answer fragment with non-whitespace text. Role, metadata and separate reasoning fields do not start that clock. **Byte to text** is the difference for each request with both observations. A gap can include generation, buffering or transport. It cannot identify reasoning time on its own. Non-streaming requests have no first-token time. Summary percentiles use successful measured requests with available values.
 
+### Thinking tokens and stream diagnostics
+
+Open **Performance → Thinking** for a smoke test or select a row in **Requests**. For multiple successful replies the panel shows P50 values separately for measured and estimated samples. A missing count stays unavailable. A provider-reported zero is displayed as zero.
+
+- **Measured thinking tokens** come from the provider's usage breakdown. InferBench reads `completion_tokens_details.reasoning_tokens`, `output_tokens_details.reasoning_tokens`, `reasoning_tokens` and `thinking_tokens`. Completion usage can include hidden work.
+- **Estimated thinking tokens** require explicit reasoning events, a successful text response, a reported completion total and a matching tokenizer. Select a tokenizer in Studio or pass `--tokenizer PATH` to `run` with a local Hugging Face tokenizer.json for the deployed model. InferBench subtracts the tokenized visible answer from the completion total before any report truncation. Formatting and special tokens can affect the difference. Tool calls, missing counts and nonpositive differences suppress estimation. Estimates never set provider usage or billing. No reply saving is required.
+- **Thinking time** comes from `timings.reasoning_ms` when available. **Reasoning to answer** is the observed interval from the first explicit reasoning event to the first visible text. Interleaved reasoning after visible text invalidates the interval. The separate byte-to-text delay may include other work and buffering.
+- **Thinking tok/s** uses the reported count and provider duration. Rates using an estimated count or a stream interval are labeled estimated. Zero-length intervals have no rate.
+- **Stream diagnostics** show recognized reply and usage field names, counts of empty deltas before visible text and whether additional fields were omitted. Raw payloads, unrecognized field names and structured reasoning text are excluded. Empty deltas alone establish neither thinking time nor a token count.
+
 ### Understanding failed requests
 
 The issue summary groups errors by cause and separates cancellations from failures. Select **View requests** on a cause to filter the log. Select a status or request number for HTTP status, finish reason, completion counts, timings and guidance.
