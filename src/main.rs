@@ -1,0 +1,202 @@
+mod agent;
+mod config;
+mod engine;
+mod lab;
+mod metrics;
+mod output;
+mod plan;
+mod runner;
+mod sensors;
+mod server;
+mod stream;
+mod workload;
+
+use anyhow::{Result, ensure};
+use clap::{Parser, Subcommand};
+use config::Config;
+use std::{fs, path::PathBuf};
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Verify local storage, dashboard assets and a built-in loopback benchmark.
+    Doctor,
+    /// Run a machine-readable operation. Use --input - for JSON on stdin.
+    Agent {
+        /// doctor, list-profiles, list-models, discover-local, list-recipes, preview-benchmark, start-benchmark,
+        /// get-run, control-run, list-runs or compare-runs
+        operation: String,
+        #[arg(long, default_value = "{}")]
+        input: String,
+        /// JSON is the default output format.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Serve the agent tools over MCP stdio.
+    Mcp,
+    #[command(name = "__worker", hide = true)]
+    Worker { preview_id: String },
+    /// Open the local benchmark API and interactive dashboard.
+    Serve {
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        #[arg(long, default_value = "runs")]
+        data_dir: PathBuf,
+    },
+    /// Run a streaming chat benchmark and save a dashboard-compatible report.
+    Run {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = "runs/report.json")]
+        out: PathBuf,
+        /// Also write one CSV row per measured request.
+        #[arg(long)]
+        csv: Option<PathBuf>,
+        /// Also write a self-contained dashboard with this run selected.
+        #[arg(long)]
+        html: Option<PathBuf>,
+        /// Check settings and show the request budget without making HTTP calls.
+        #[arg(long)]
+        dry_run: bool,
+        /// GET the model IDs from this API base without sending a prompt or creating a report.
+        #[arg(long, conflicts_with_all = ["dry_run", "smoke"])]
+        list_models: bool,
+        /// Send just one request without warm-up.
+        #[arg(long)]
+        smoke: bool,
+        /// Override the approximate length of each synthetic input.
+        #[arg(long)]
+        input_tokens: Option<usize>,
+        /// Override the per-request completion cap, including reasoning.
+        #[arg(long)]
+        max_output_tokens: Option<u32>,
+        /// Set chat_template_kwargs.enable_thinking or leave it to the server.
+        #[arg(long, value_parser = ["default", "on", "off"])]
+        thinking: Option<String>,
+        /// Save visible replies in local JSON and HTML reports. Replies may contain private data.
+        #[arg(long)]
+        save_responses: bool,
+        #[arg(long)]
+        model: Option<String>,
+        /// API base including the version path, e.g. http://127.0.0.1:8000/v1.
+        #[arg(long)]
+        base_url: Option<String>,
+    },
+    /// Create an offline HTML dashboard from a saved report.
+    View {
+        report: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    match Cli::parse().command {
+        Command::Doctor => agent::cli("doctor", "{}").await,
+        Command::Agent {
+            operation, input, ..
+        } => agent::cli(&operation, &input).await,
+        Command::Mcp => agent::mcp().await?,
+        Command::Worker { preview_id } => agent::worker::run(preview_id).await,
+        Command::Serve { port, data_dir } => server::serve(port, data_dir).await?,
+        Command::View { report, out } => {
+            let path = out.unwrap_or_else(|| report.with_extension("html"));
+            output::prepare(&path)?;
+            let html = output::dashboard(&fs::read_to_string(report)?)?;
+            output::save(&path, html.as_bytes())?;
+        }
+        Command::Run {
+            config,
+            out,
+            csv,
+            html,
+            dry_run,
+            list_models,
+            smoke,
+            input_tokens,
+            max_output_tokens,
+            thinking,
+            save_responses,
+            model,
+            base_url,
+        } => {
+            let mut cfg = Config::read(&config)?;
+            if let Some(mode) = thinking {
+                cfg.workload.enable_thinking = match mode.as_str() {
+                    "on" => Some(true),
+                    "off" => Some(false),
+                    _ => None,
+                };
+            }
+            cfg.workload.save_responses |= save_responses;
+            if let Some(m) = model {
+                cfg.target.model = m;
+            }
+            if let Some(base) = base_url {
+                cfg.target.base_url = base;
+            }
+            cfg.normalize_target()?;
+            if smoke {
+                cfg.load.levels = vec![1];
+                cfg.load.requests_per_level = 1;
+                cfg.load.warmup_per_level = 0;
+                if let Some(cap) = cfg.workload.smoke_max_output_tokens {
+                    cfg.workload.max_output_tokens = cap;
+                }
+            }
+            if let Some(n) = input_tokens {
+                ensure!(
+                    cfg.workload.source == "synthetic",
+                    "--input-tokens requires a synthetic workload"
+                );
+                cfg.workload.input_tokens = Some(n);
+            }
+            if let Some(cap) = max_output_tokens {
+                cfg.workload.max_output_tokens = cap;
+            }
+            let url = cfg.validate()?;
+            if list_models {
+                return runner::list_models(&cfg, &url).await;
+            }
+            let prompts = cfg.prompts()?;
+            cfg.describe();
+            println!("POST {url}");
+            if dry_run {
+                return Ok(());
+            }
+            ensure!(
+                cfg.target.model != "your-model-id",
+                "set --model to your served model ID"
+            );
+            let mut paths = std::collections::HashSet::new();
+            for path in std::iter::once(&out).chain(csv.iter()).chain(html.iter()) {
+                ensure!(paths.insert(path), "use distinct output paths");
+                output::prepare(path)?;
+            }
+            let report = tokio::select! {
+                result = runner::run(&cfg,url,&prompts) => result?,
+                _ = tokio::signal::ctrl_c() => anyhow::bail!("cancelled, no report written"),
+            };
+            let data = serde_json::to_string(&report)?;
+            output::save(&out, data.as_bytes())?;
+            if let Some(path) = csv {
+                output::csv(&path, &report)?;
+            }
+            if let Some(path) = html {
+                output::save(&path, output::dashboard(&data)?.as_bytes())?;
+            }
+            ensure!(
+                report.steps.iter().all(|s| s.summary.successful > 0),
+                "no successful requests at the final level, see report"
+            );
+        }
+    }
+    Ok(())
+}

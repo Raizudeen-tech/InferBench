@@ -1,0 +1,38 @@
+# Start with --smoke --model YOUR_MODEL before running the full sweep.
+name = "Short chat"
+seed = 42
+
+[target]
+protocol = "openai-chat"
+base_url = "http://127.0.0.1:8000/v1"
+model = "your-model-id"
+include_usage = true
+# Enable only when your server supports streamed token logprobs.
+logprobs = false
+# api_key_env = "INFERBENCH_API_KEY"
+
+[workload]
+source = "synthetic"
+input_tokens = 512
+# Allow reasoning on a single --smoke request. Keep the full sweep bounded.
+smoke_max_output_tokens = 5120
+max_output_tokens = 128
+# Omit enable_thinking for the provider default. The chat template must support this option.
+# enable_thinking = false
+# Replies may contain sensitive information. Enable only for local inspection.
+# save_responses = true
+temperature = 0.0
+stream = true
+prefix = "unique"
+
+[load]
+mode = "concurrency"
+levels = [1, 2, 4, 8, 16]
+warmup_per_level = 5
+requests_per_level = 100
+timeout_seconds = 60
+retries = 0
+
+[targets]
+ttft_ms = 500
+tpot_ms = 40

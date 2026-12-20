@@ -1,0 +1,88 @@
+name: Test and package InferBench
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, windows-2025, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.23.0
+      - name: Embed the locked Studio build
+        run: |
+          pnpm --dir ui install --frozen-lockfile
+          pnpm --dir ui run build
+      - name: Build and test
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup update stable --no-self-update
+          cargo +stable test --locked
+          cargo +stable build --release --locked --features portable-tls
+      - name: Test release binary on local fixtures
+        shell: pwsh
+        run: |
+          $exe = if ($IsWindows) { 'inferbench.exe' } else { 'inferbench' }
+          $env:INFERBENCH_BIN = (Resolve-Path "target/release/$exe").Path
+          node --test tests/metrics.test.js tests/runner.test.js tests/studio.test.js tests/issues.test.js tests/agent.test.js
+      - name: Package and verify user installation
+        shell: pwsh
+        run: |
+          $archive = ./scripts/package.ps1
+          $env:INFERBENCH_HOME = Join-Path $env:RUNNER_TEMP 'inferbench-check'
+          $dest = Join-Path $env:RUNNER_TEMP 'install test'
+          $unpacked = Join-Path $env:RUNNER_TEMP 'extracted'
+          New-Item -ItemType Directory -Path $unpacked | Out-Null
+          if ($IsWindows) {
+            Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
+            $installer = Get-ChildItem $unpacked -Recurse -Filter install.ps1
+            & $installer.FullName -BinDir $dest
+          } else {
+            tar -xzf $archive -C $unpacked
+            $installer = Get-ChildItem $unpacked -Recurse -Filter install.sh
+            sh $installer.FullName $dest
+          }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: inferbench-${{ matrix.runner }}
+          path: |
+            target/packages/*.zip
+            target/packages/*.tar.gz
+            target/packages/*.sha256
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    needs: package
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: inferbench-*
+          merge-multiple: true
+          path: packages
+      - name: Verify all archives and prepare a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd packages
+          sha256sum --check *.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes ./*

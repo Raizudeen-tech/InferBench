@@ -1,0 +1,279 @@
+use crate::config::Targets;
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+#[derive(Default, Debug, Serialize)]
+pub struct Request {
+    pub status: &'static str,
+    pub http_status: Option<u16>,
+    pub error: Option<&'static str>,
+    pub start_ms: f64,
+    pub first_ms: Option<f64>,
+    pub last_ms: Option<f64>,
+    pub end_ms: f64,
+    pub input_tokens: Option<u32>,
+    pub cached_tokens: Option<u32>,
+    pub cache_write_tokens: Option<u32>,
+    pub prefill_ms: Option<f64>,
+    pub prefill_tokens: Option<u32>,
+    pub prompt_tokens_per_second: Option<f64>,
+    pub prompt_rate_source: Option<&'static str>,
+    pub input_tokens_per_ttft_second: Option<f64>,
+    pub load_ms: Option<f64>,
+    pub decode_ms: Option<f64>,
+    pub first_byte_ms: Option<f64>,
+    pub events_before_text: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_truncated: Option<bool>,
+    #[serde(skip)]
+    pub text: String,
+    #[serde(skip)]
+    pub first_text_len: usize,
+    pub output_tokens: Option<u32>,
+    pub first_chunk_tokens: Option<u32>,
+    pub completion_tokens: Option<u32>,
+    pub reasoning_tokens: Option<u32>,
+    pub finish_reason: Option<&'static str>,
+    pub termination: Option<&'static str>,
+    pub stream_events: usize,
+    /// Count evidence of reasoning without retaining its contents or estimating tokens.
+    pub reasoning_events: usize,
+    pub content_events: usize,
+    pub longest_gap_ms: Option<f64>,
+}
+
+impl Request {
+    /// Bound stored replies independently of the full text used for scoring.
+    pub fn save_response(&mut self, attempts: usize) {
+        let limit = 64 * 1024 * 1024 / attempts.max(1);
+        let end = self.text.floor_char_boundary(limit.min(self.text.len()));
+        self.response = Some(self.text[..end].to_owned());
+        self.response_truncated = Some(end < self.text.len());
+    }
+
+    pub fn ttfb(&self) -> Option<f64> {
+        self.first_byte_ms.map(|first| first - self.start_ms)
+    }
+
+    pub fn byte_to_text(&self) -> Option<f64> {
+        Some(self.first_ms? - self.first_byte_ms?)
+    }
+
+    pub fn rate(tokens: Option<u32>, ms: Option<f64>) -> Option<f64> {
+        let n = tokens.filter(|n| *n > 0)?;
+        let rate = 1000. * f64::from(n) / ms.filter(|ms| *ms > 0.)?;
+        (rate.is_finite() && rate > 0.).then_some(rate)
+    }
+
+    pub fn ttft(&self) -> Option<f64> {
+        self.first_ms.map(|first| first - self.start_ms)
+    }
+
+    pub fn tpot(&self) -> Option<f64> {
+        let span = self.last_ms? - self.first_ms?;
+        let tokens = self.output_tokens?.checked_sub(self.first_chunk_tokens?)?;
+        (span > 0.0 && tokens > 0).then(|| span / f64::from(tokens))
+    }
+
+    pub fn latency(&self) -> f64 {
+        self.end_ms - self.start_ms
+    }
+}
+
+#[derive(Serialize)]
+pub struct Distribution {
+    pub count: usize,
+    pub mean: f64,
+    pub min: f64,
+    pub p50: f64,
+    pub p90: f64,
+    pub p95: f64,
+    pub p99: f64,
+    pub max: f64,
+}
+
+pub(crate) fn dist(values: impl Iterator<Item = f64>) -> Option<Distribution> {
+    let mut v: Vec<_> = values.collect();
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_unstable_by(f64::total_cmp);
+    let count = v.len();
+    let p = |q: usize| v[(count * q).div_ceil(100) - 1];
+    Some(Distribution {
+        count,
+        mean: v.iter().sum::<f64>() / count as f64,
+        min: v[0],
+        p50: p(50),
+        p90: p(90),
+        p95: p(95),
+        p99: p(99),
+        max: p(100),
+    })
+}
+
+#[derive(Serialize)]
+pub struct Summary {
+    pub seconds: f64,
+    pub successful: usize,
+    pub failures: BTreeMap<&'static str, usize>,
+    pub req_per_sec: f64,
+    pub output_tok_per_sec: Option<f64>,
+    pub goodput: Option<f64>,
+    pub ttfb_ms: Option<Distribution>,
+    pub byte_to_text_ms: Option<Distribution>,
+    pub ttft_ms: Option<Distribution>,
+    pub tpot_ms: Option<Distribution>,
+    pub decode_tok_per_sec: Option<Distribution>,
+    pub prompt_tokens_per_second: Option<Distribution>,
+    pub input_tokens_per_ttft_second: Option<Distribution>,
+    pub latency_ms: Option<Distribution>,
+    pub longest_gap_ms: Option<Distribution>,
+}
+
+impl Summary {
+    pub fn new(requests: &[Request], targets: Targets) -> Self {
+        let start = requests
+            .iter()
+            .map(|r| r.start_ms)
+            .fold(f64::INFINITY, f64::min);
+        let end = requests.iter().map(|r| r.end_ms).fold(0., f64::max);
+        let seconds = (end - start) / 1000.;
+        let ok = requests.iter().filter(|r| r.status == "ok");
+        let successful = ok.clone().count();
+        let mut failures = BTreeMap::new();
+        for r in requests.iter().filter(|r| r.status != "ok") {
+            *failures.entry(r.status).or_default() += 1;
+        }
+        let tokens: Option<u64> = ok.clone().map(|r| r.output_tokens.map(u64::from)).sum();
+        let passing: Option<usize> = ok
+            .clone()
+            .map(|r| {
+                let (ttft, tpot) = (r.ttft()?, r.tpot()?);
+                Some(usize::from(
+                    ttft <= targets.ttft_ms.into() && tpot <= targets.tpot_ms.into(),
+                ))
+            })
+            .sum();
+        Self {
+            seconds,
+            successful,
+            failures,
+            req_per_sec: successful as f64 / seconds,
+            output_tok_per_sec: tokens.map(|n| n as f64 / seconds),
+            goodput: passing.map(|n| n as f64 / seconds),
+            ttfb_ms: dist(ok.clone().filter_map(Request::ttfb)),
+            byte_to_text_ms: dist(ok.clone().filter_map(Request::byte_to_text)),
+            ttft_ms: dist(ok.clone().filter_map(Request::ttft)),
+            tpot_ms: dist(ok.clone().filter_map(Request::tpot)),
+            decode_tok_per_sec: dist(ok.clone().filter_map(Request::tpot).map(|v| 1000. / v)),
+            prompt_tokens_per_second: dist(ok.clone().filter_map(|r| r.prompt_tokens_per_second)),
+            input_tokens_per_ttft_second: dist(
+                ok.clone().filter_map(|r| r.input_tokens_per_ttft_second),
+            ),
+            latency_ms: dist(ok.clone().map(Request::latency)),
+            longest_gap_ms: dist(ok.filter_map(|r| r.longest_gap_ms)),
+        }
+    }
+
+    pub fn print(&self, level: usize, total: usize) {
+        let fmt = |v: Option<f64>| v.map_or_else(|| "n/a".to_string(), |n| format!("{n:.2}"));
+        println!(
+            "c={level} | {}/{} ok | {:.2} req/s | {} output tok/s | {} good req/s",
+            self.successful,
+            total,
+            self.req_per_sec,
+            fmt(self.output_tok_per_sec),
+            fmt(self.goodput)
+        );
+        println!(
+            "  {:<19} {:>9} {:>9} {:>9} {:>9} {:>9}",
+            "metric", "mean", "p50", "p90", "p95", "p99"
+        );
+        for (label, d) in [
+            ("first byte ms", &self.ttfb_ms),
+            ("first visible ms", &self.ttft_ms),
+            ("byte to text ms", &self.byte_to_text_ms),
+            ("end to end ms", &self.latency_ms),
+            ("per token ms", &self.tpot_ms),
+            ("decode tok/s", &self.decode_tok_per_sec),
+            ("prompt tok/s", &self.prompt_tokens_per_second),
+            ("input/TTFT tok/s", &self.input_tokens_per_ttft_second),
+            ("longest gap ms", &self.longest_gap_ms),
+        ] {
+            if let Some(v) = d {
+                println!(
+                    "  {label:<19} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2}",
+                    v.mean, v.p50, v.p90, v.p95, v.p99
+                );
+            } else {
+                println!("  {label:<19}       n/a");
+            }
+        }
+        if !self.failures.is_empty() {
+            eprintln!("  failures: {:?}", self.failures);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn overlap_and_trailing_usage() {
+        let a = Request {
+            status: "ok",
+            start_ms: 100.,
+            first_ms: Some(200.),
+            last_ms: Some(600.),
+            end_ms: 650.,
+            output_tokens: Some(12),
+            first_chunk_tokens: Some(2),
+            ..Request::default()
+        };
+        let b = Request {
+            status: "timeout",
+            start_ms: 300.,
+            end_ms: 1100.,
+            ..Request::default()
+        };
+        let s = Summary::new(
+            &[a, b],
+            Targets {
+                ttft_ms: 100,
+                tpot_ms: 40,
+            },
+        );
+        assert_eq!(s.seconds, 1.);
+        assert_eq!(s.goodput, Some(1.));
+        assert_eq!(s.output_tok_per_sec, Some(12.));
+        assert_eq!(s.decode_tok_per_sec.unwrap().p50, 25.);
+        assert_eq!(s.latency_ms.unwrap().mean, 550.);
+        assert_eq!(s.ttft_ms.unwrap().p95, 100.);
+    }
+
+    #[test]
+    fn ranks_and_missing_counts() {
+        let d = dist([30., 10., 20., 0.].into_iter()).unwrap();
+        assert_eq!((d.p50, d.p99), (10., 30.));
+        let r = Request {
+            status: "ok",
+            start_ms: 0.,
+            first_ms: Some(1.),
+            last_ms: Some(1.),
+            end_ms: 3.,
+            ..Request::default()
+        };
+        let s = Summary::new(
+            &[r],
+            Targets {
+                ttft_ms: 500,
+                tpot_ms: 40,
+            },
+        );
+        assert_eq!(s.goodput, None);
+        assert_eq!(s.output_tok_per_sec, None);
+    }
+}

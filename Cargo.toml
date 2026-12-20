@@ -1,0 +1,31 @@
+[package]
+name = "inferbench"
+version = "0.3.0"
+edition = "2024"
+description = "Measure streaming LLM inference latency and throughput"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "stream", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "signal", "sync", "net", "process"] }
+toml = "0.8"
+axum = "0.8"
+rusqlite = "0.37"
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+sha2 = "0.10"
+rmcp = { version = "3.15", default-features = false, features = ["server", "macros", "transport-io"] }
+schemars = "1"
+getrandom = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[features]
+default = ["bundled"]
+bundled = ["rusqlite/bundled"]
+portable-tls = ["reqwest/native-tls-vendored"]

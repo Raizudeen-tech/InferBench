@@ -1,0 +1,860 @@
+export type Prices = {
+  name: string
+  enabled: boolean
+  input: number
+  cached: number
+  write: number
+  output: number
+  reasoning: number | null
+  hourly: number
+  threshold: number
+  multiplier: number
+  currency: string
+  inr: number
+}
+export type Plan = {
+  name: string
+  provider: string
+  base_url: string
+  model: string
+  key?: string
+  mode: string
+  levels: number[]
+  requests: number
+  warmup: number
+  timeout: number
+  retries: number
+  duration: number
+  load: string
+  rps: number
+  ramp: number
+  burst: number
+  interval: number
+  lengths: number[]
+  target_output?: number | null
+  max_output: number | null
+  window: number
+  tokenizer: string
+  prompt: string
+  system: string
+  stream: boolean
+  usage: boolean
+  logprobs: boolean
+  seed: number | null
+  temperature: number
+  top_p: number | null
+  top_k: number | null
+  presence: number | null
+  frequency: number | null
+  stop: string[]
+  reasoning: string
+  enable_thinking?: boolean | null
+  save_responses?: boolean
+  extra: string
+  output_field: string
+  turns: number
+  parts: number
+  part_output: number
+  depth: number
+  prefix: number
+  delay: number
+  documents: number
+  ttft: number
+  tpot: number
+  budget: number
+  spend: number
+  prices: Prices
+  prom_url: string
+  monitor: boolean
+  save_text: boolean
+  redacted: boolean
+}
+export type Row = Record<string, any>
+export type Run = {
+  legacy?: { raw: string; config: Row }
+  id: number
+  state: string
+  detail: string
+  active: number
+  elapsed: number
+  tokens: number
+  spend: number
+  hourly: number
+  plan: Plan
+  preview: Row
+  rows: Row[]
+  samples: Row[]
+}
+export type Meta = {
+  id: number
+  state: string
+  name: string
+  model: string
+  mode: string
+  ok: number
+  total: number
+  elapsed: number
+  agent?: boolean
+  shared?: boolean
+  report_available?: boolean
+  dashboard_url?: string
+  detail?: string
+}
+export type Recipe = { name: string; description: string; settings: Partial<Plan> }
+export type LocalServer = {
+  label: string
+  target: Pick<Plan, 'base_url' | 'provider'>
+  models: string[]
+  total: number
+}
+export type Bootstrap = {
+  defaults: Plan
+  recipes: Record<string, Recipe>
+  presets: Plan[]
+  history: Meta[]
+  tokenizers: string[]
+  version: string
+}
+export type Opts = Record<string, string>
+export const modes: Opts = {
+  unique: 'Unique prompts',
+  static: 'Custom text',
+  sweep: 'Length sweep',
+  progressive: 'Growing conversation',
+  generated: 'Generated document',
+  retention: 'Passcode recall',
+  identical: 'Identical prompts',
+  shared: 'Shared prefix',
+  mutate: 'Prefix mutations',
+  expiry: 'Cache expiry',
+  pressure: 'Cache pressure',
+  parallel: 'Concurrent reuse',
+}
+export const descriptions: Opts = {
+  unique: 'Each request begins with a different record ID and a fresh synthetic context.',
+  static:
+    'Send the supplied text on every request. Leave the output target blank for an unchanged prompt.',
+  sweep: 'Compare latency and throughput across multiple input lengths using independent prompts.',
+  progressive:
+    'Start short, append each visible answer, and ask a follow-up until a target or turn limit is reached.',
+  generated:
+    'Generate independent short notes, join the answers and trim or pad the document to each target. Preparation is billed separately.',
+  retention: 'Hide a unique passcode at the selected depth and check whether the model returns it.',
+  identical: 'Send a first request, then replay its exact messages sequentially.',
+  shared:
+    'Keep a fixed share of the synthetic document. Vary the suffix on each sequential request.',
+  mutate:
+    'Cycle through the original and three variants with an edit near the start, middle or end.',
+  expiry: 'Repeat the same request sequentially with a fixed delay after each response.',
+  pressure:
+    'Prime one document, send unrelated documents, then repeat the first one to probe eviction.',
+  parallel: 'Send the same input concurrently to test simultaneous prefix reuse.',
+}
+export const loads: Opts = {
+  concurrency: 'Fixed concurrency',
+  rate: 'Requests per second',
+  ramp: 'Ramp up',
+  burst: 'Bursts',
+  soak: 'Soak test',
+  stress: 'Stress sweep',
+}
+export const active = (r?: Run | null) =>
+  !!r && ['running', 'paused', 'stopping', 'ending'].includes(r.state)
+
+// Recipes replace the traffic pattern, independent of the previous draft.
+// Keep the user's endpoint, generation cap, pricing and dispatch budgets.
+export function applyRecipe(p: Plan, recipe: Recipe): Plan {
+  return {
+    ...p,
+    name: recipe.name,
+    load: 'concurrency',
+    warmup: 0,
+    retries: 0,
+    duration: 0,
+    rps: 1,
+    ramp: 10,
+    burst: 4,
+    interval: 2,
+    turns: 8,
+    parts: 4,
+    part_output: 256,
+    depth: 50,
+    prefix: 90,
+    delay: 5,
+    documents: 3,
+    target_output: null,
+    prompt: '',
+    system: '',
+    stop: [],
+    extra: '',
+    redacted: false,
+    ...recipe.settings,
+  }
+}
+
+export function recipeMatches(p: Plan, recipe: Recipe) {
+  const expected = applyRecipe(p, recipe)
+  return (Object.keys(expected) as (keyof Plan)[]).every(
+    (k) => k === 'name' || JSON.stringify(expected[k]) === JSON.stringify(p[k]),
+  )
+}
+
+export type DraftIssue = { field: string; tab: number; message: string }
+export function draftIssue(p: Plan): DraftIssue | null {
+  const issue = (field: string, message: string, tab = 0) => ({ field, tab, message })
+  try {
+    const url = new URL(p.base_url.trim())
+    if (
+      !['http:', 'https:'].includes(url.protocol) ||
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash
+    )
+      return issue(
+        'base_url',
+        'Use an HTTP or HTTPS base URL without credentials, query or fragment.',
+      )
+  } catch {
+    return issue('base_url', 'Enter your model server’s full HTTP or HTTPS address.')
+  }
+  if (
+    !p.model.trim() ||
+    new TextEncoder().encode(p.model.trim()).length > 256 ||
+    /[\x00-\x1f\x7f]/.test(p.model.trim())
+  )
+    return issue('model', 'Choose List models or enter the exact served model ID.')
+  if (!p.name.trim() || new TextEncoder().encode(p.name.trim()).length > 150)
+    return issue('name', 'Enter a run name up to 150 bytes.')
+  if (p.mode === 'static' && !p.prompt.trim())
+    return issue('prompt', 'Enter the full prompt for this scenario.')
+  const integer = (v: number, min: number, max: number) =>
+    Number.isSafeInteger(v) && v >= min && v <= max
+  if (
+    p.mode !== 'static' &&
+    (!integer(p.lengths.length, 1, 64) || p.lengths.some((n) => !integer(n, 1, 2000000)))
+  )
+    return issue('lengths', 'Enter 1–64 positive whole token counts, separated by commas.')
+  if (!integer(p.levels.length, 1, 64) || p.levels.some((n) => !integer(n, 1, 256)))
+    return issue('levels', 'Use 1–64 concurrency levels between 1 and 256.', 2)
+  const min =
+    p.mode === 'mutate'
+      ? 4
+      : ['shared', 'identical', 'parallel', 'expiry', 'pressure'].includes(p.mode)
+        ? 2
+        : 1
+  if (!integer(p.requests, min, 10000))
+    return issue('requests', `Enter a whole number from ${min} to 10,000 for this scenario.`)
+  if (!integer(p.window, 2, 2000000))
+    return issue('window', 'Use a context window from 2 to 2,000,000 tokens.')
+  if (p.max_output != null && !integer(p.max_output, 1, p.window - 1))
+    return issue('max_output', 'Use a positive whole token limit below the context window.')
+  if (p.target_output != null && !integer(p.target_output, 1, p.max_output ?? p.window))
+    return issue('target_output', 'Use a positive whole number within the output limit.')
+  if (p.mode === 'generated') {
+    if (!integer(p.parts, 1, 128)) return issue('parts', 'Enter 1–128 source notes.')
+    if (!integer(p.part_output, 1, Math.min(p.window - 128, Math.floor(2000000 / p.parts))))
+      return issue(
+        'part_output',
+        'Use a positive whole token count. Leave 128 tokens in the window and keep all notes within 2,000,000 tokens.',
+      )
+  }
+  if (p.mode === 'progressive' && !integer(p.turns, 1, 100))
+    return issue('turns', 'Enter 1–100 turns.')
+  if (p.mode === 'retention' && !integer(p.depth, 0, 100))
+    return issue('depth', 'Enter a whole percentage from 0 to 100.')
+  if (p.mode === 'shared' && !integer(p.prefix, 0, 100))
+    return issue('prefix', 'Enter a whole percentage from 0 to 100.')
+  if (p.mode === 'pressure' && !integer(p.documents, 1, 100))
+    return issue('documents', 'Enter 1–100 documents.')
+  if (p.mode === 'expiry' && !(p.delay >= 0 && p.delay <= 86400))
+    return issue('delay', 'Use a delay from 0 to 86,400 seconds.')
+  if (
+    p.mode !== 'progressive' &&
+    p.mode !== 'static' &&
+    p.lengths.some((n) => n + 7 + (p.max_output ?? p.target_output ?? 1) > p.window)
+  )
+    return issue(
+      'lengths',
+      'Reduce the input size or leave more context for the reply and chat formatting.',
+    )
+  if (!integer(p.warmup, 0, 1000)) return issue('warmup', 'Use 0–1,000 warm-ups.', 2)
+  if (!integer(p.retries, 0, 5)) return issue('retries', 'Use 0–5 retries.', 2)
+  if (!integer(p.timeout, 1, 3600)) return issue('timeout', 'Use 1–3,600 seconds.', 2)
+  if (!integer(p.duration, p.load === 'soak' ? 1 : 0, 86400))
+    return issue(
+      'duration',
+      'Enter a whole duration up to 86,400 seconds. A soak test needs at least one second.',
+      2,
+    )
+  if (!integer(p.budget, 0, Number.MAX_SAFE_INTEGER))
+    return issue('budget', 'Use a nonnegative whole token count.', 2)
+  if (p.spend < 0) return issue('spend', 'Enter zero or a positive spending limit.', 2)
+  if ((p.spend > 0 || p.budget > 0) && p.max_output == null)
+    return issue('max_output', 'Set a completion limit to enforce your token or spend budget.')
+  if (p.load === 'rate' && !(p.rps >= 0.01 && p.rps <= 10000))
+    return issue('rps', 'Use a rate from 0.01 to 10,000 requests per second.', 2)
+  if (p.load === 'ramp' && !integer(p.ramp, 0, 86400))
+    return issue('ramp', 'Use 0–86,400 whole seconds.', 2)
+  if (p.load === 'burst') {
+    if (!integer(p.burst, 1, 10000)) return issue('burst', 'Enter 1–10,000 requests per burst.', 2)
+    if (!(p.interval >= 0.01 && p.interval <= 3600))
+      return issue('interval', 'Use 0.01–3,600 seconds between bursts.', 2)
+  }
+  if (p.ttft <= 0 || p.tpot <= 0)
+    return issue(p.ttft <= 0 ? 'ttft' : 'tpot', 'Use a positive latency target.', 2)
+  if (p.temperature < 0 || p.temperature > 2)
+    return issue('temperature', 'Use a temperature between 0 and 2.', 1)
+  if (p.top_p != null && !(p.top_p >= 0 && p.top_p <= 1))
+    return issue('top_p', 'Use a value from 0 to 1.', 1)
+  for (const field of ['seed', 'top_k'] as const)
+    if (p[field] != null && !integer(p[field], 0, 4294967295))
+      return issue(field, 'Enter a whole number from 0 to 4,294,967,295.', 1)
+  for (const field of ['presence', 'frequency'] as const)
+    if (p[field] != null && !(p[field] >= -2 && p[field] <= 2))
+      return issue(field, 'Use a penalty from −2 to 2.', 1)
+  const c = p.prices
+  const categories = ['input', 'cached', 'write', 'output', 'reasoning', 'hourly'] as const
+  if (c.enabled) {
+    for (const field of categories)
+      if (c[field] != null && !(c[field] >= 0 && c[field] <= 1e10))
+        return issue(field, 'Use a nonnegative price up to 10 billion.', 3)
+    if (!integer(c.threshold, 0, Number.MAX_SAFE_INTEGER))
+      return issue('threshold', 'Enter a nonnegative whole token count.', 3)
+    if (!(c.multiplier >= 0.01 && c.multiplier <= 1000))
+      return issue('multiplier', 'Enter a multiplier from 0.01 to 1,000.', 3)
+    if (c.currency === 'INR' && !(c.inr > 0 && c.inr <= 1e10))
+      return issue('inr', 'Enter a positive exchange rate.', 3)
+  }
+  if (p.spend > 0 && (!c.enabled || !categories.some((k) => (c[k] ?? 0) > 0)))
+    return issue('spend', 'Enable Pricing and set a nonzero rate, or clear the spend limit.', 2)
+  if (p.extra.trim()) {
+    try {
+      const obj = JSON.parse(p.extra)
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw Error()
+    } catch {
+      return issue('extra', 'Enter a valid JSON object.', 1)
+    }
+  }
+  return null
+}
+
+export function comparisonWarnings(a: Run, b: Run): string[] {
+  const warnings: string[] = []
+  const keys = [...new Set([...Object.keys(a.plan), ...Object.keys(b.plan)])].sort()
+  const changes = keys.filter(
+    (k) =>
+      !['name', 'key', 'save_text', 'save_responses', 'redacted'].includes(k) &&
+      JSON.stringify((a.plan as Row)[k] ?? null) !== JSON.stringify((b.plan as Row)[k] ?? null),
+  )
+  if (changes.length)
+    warnings.push(
+      'Settings differ in ' +
+        changes.map((k) => k.replaceAll('_', ' ')).join(', ') +
+        '. Check these before interpreting a change in performance.',
+    )
+  if (a.plan.redacted || b.plan.redacted)
+    warnings.push('Private fields were omitted. Prompt equivalence cannot be verified.')
+  if ([a, b].some((r) => !['completed', 'imported'].includes(r.state)))
+    warnings.push(
+      'At least one run was incomplete. Changes are hidden until both runs are complete.',
+    )
+  else if ([a, b].some((r) => r.rows.some((x) => x.phase === 'measure' && x.status !== 'ok')))
+    warnings.push('Review failed requests before comparing timings.')
+  if ([a, b].some((r) => groups(r.rows, r.plan).some((g) => g.ok.length < 100)))
+    warnings.push('Small samples make tail latency estimates uncertain.')
+  return warnings
+}
+
+export function explainResults(
+  r: Run,
+  s: ReturnType<typeof stats>,
+  all: ReturnType<typeof groups>,
+) {
+  const ok = s.ok.length,
+    total = s.r.length
+  const notes: string[] = []
+  if (!total || ok !== total || !['completed', 'imported'].includes(r.state))
+    notes.push(
+      'Check the run status and request issues before retrying or drawing conclusions about capacity.',
+    )
+  else if (total === 1 && r.plan.mode === 'retention' && s.accuracy != null)
+    notes.push(
+      (s.accuracy === 100 ? 'The reply contained the passcode.' : 'The reply missed the passcode.') +
+        ' One probe checks only this input length and depth.',
+    )
+  else if (total === 1)
+    notes.push(
+      'The endpoint returned visible text. One reply confirms connectivity only. Use the latency recipe for repeated measurements.',
+    )
+  else {
+    if (s.ttft.p50 != null)
+      notes.push(`Half of the timed replies started within ${num(s.ttft.p50)} ms.`)
+    if (all.some((g) => g.ok.length < 100))
+      notes.push(
+        'At least one group has fewer than 100 replies. Treat tail latency as exploratory.',
+      )
+    if (s.good == null)
+      notes.push(
+        'Goodput needs both first-token and per-token timing. Check streaming and first-chunk counts.',
+      )
+    else if (
+      all.length > 1 &&
+      all.length === r.plan.levels.length &&
+      r.plan.lengths.length === 1 &&
+      ['stress', 'concurrency'].includes(r.plan.load) &&
+      new Set(all.map((g) => g.level)).size > 1 &&
+      all.every((g) => g.r.length === r.plan.requests && g.r.length >= g.level && g.good != null)
+    ) {
+      const best = bestGroup(all)
+      notes.push(
+        best
+          ? `Concurrency ${best.level} delivered the most replies per second within both latency targets. Repeat near this level to confirm.`
+          : 'No measured reply met both targets. Review latency before increasing load.',
+      )
+    }
+  }
+  if (ok && s.rate == null) notes.push('Output speed needs usage counts or a matching tokenizer.')
+  if (r.plan.mode === 'identical')
+    notes.push(
+      s.hit == null
+        ? 'Cache reads are unknown. Latency alone cannot establish reuse.'
+        : `The provider reported cache reads for ${num(s.hit)}% of input tokens.`,
+    )
+  return notes.join(' ')
+}
+export async function api(path: string, data?: unknown) {
+  const res = await fetch(
+    '/api/' + path,
+    data !== undefined
+      ? {
+          method: 'POST',
+          headers: {
+            'x-inferbench': '1',
+            'content-type': data instanceof File ? 'application/octet-stream' : 'application/json',
+          },
+          body: data instanceof File ? data : JSON.stringify(data),
+        }
+      : {},
+  )
+  if (!res.ok) throw new Error((await res.text()).slice(0, 300) || 'Request failed')
+  return res.json()
+}
+export const num = (n?: number | null, d = 1) =>
+  n == null || !Number.isFinite(n) ? '—' : n.toLocaleString('en-US', { maximumFractionDigits: d })
+export const money = (n: number | null | undefined, p: Prices) =>
+  n == null
+    ? '—'
+    : (p.currency === 'INR' ? '₹' : '$') +
+      num(n * (p.currency === 'INR' ? p.inr : 1), n < 0.01 ? 7 : 4)
+export const date = (id: number) =>
+  new Date(id).toLocaleString(undefined, {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+export const sum = (r: Row[], f: (a: Row) => number | null | undefined) =>
+  r.reduce((n, a) => n + (f(a) ?? 0), 0)
+export function known(r: Row[], f: (a: Row) => number | undefined | null) {
+  return r.length && r.every((x) => f(x) != null) ? sum(r, f) : null
+}
+export function dist(rows: Row[], key: string) {
+  const arr = rows
+    .map((r) => r[key])
+    .filter(Number.isFinite)
+    .sort((a, b) => a - b)
+  const q = (p: number) => arr[Math.ceil((arr.length * p) / 100) - 1] ?? null
+  return {
+    count: arr.length,
+    min: arr[0],
+    p50: q(50),
+    p90: q(90),
+    p95: q(95),
+    p99: q(99),
+    max: arr.at(-1),
+    mean: arr.length ? arr.reduce((a, b) => a + b) / arr.length : null,
+  }
+}
+// Also recover rates from older reports that stored only the original timing fields.
+export function promptMetrics(r: Row) {
+  const ollama = r.termination === 'ollama_done'
+  const processed = r.prefill_tokens ?? (ollama ? r.input_tokens - (r.cached_tokens ?? 0) : null)
+  const speed =
+    r.prompt_tokens_per_second ??
+    (processed > 0 && r.prefill_ms > 0 ? (1000 * processed) / r.prefill_ms : null)
+  const effective =
+    r.input_tokens_per_ttft_second ??
+    (r.input_tokens > 0 && r.ttft > 0 ? (1000 * r.input_tokens) / r.ttft : null)
+  return {
+    prompt: r.status === 'ok' && Number.isFinite(speed) && speed > 0 ? speed : null,
+    inputRate: r.status === 'ok' && Number.isFinite(effective) && effective > 0 ? effective : null,
+    unknownCache: ollama && r.cached_tokens == null && speed > 0,
+  }
+}
+export function latencyResult(row: Row, plan: Plan) {
+  if (row.status !== 'ok') return 'failed'
+  if (row.ttft == null || row.tpot == null) return 'unknown'
+  return row.ttft <= plan.ttft && row.tpot <= plan.tpot ? 'pass' : 'miss'
+}
+
+function windowMs(rows: Row[]) {
+  let start = Infinity,
+    end = -Infinity
+  for (const row of rows) {
+    start = Math.min(start, row.start_ms + (row.clockOffset ?? 0))
+    end = Math.max(end, row.end_ms + (row.clockOffset ?? 0))
+  }
+  return rows.length ? end - start : 0
+}
+
+export const thinkingLabel = (p: Plan) =>
+  p.enable_thinking == null ? 'Provider default' : p.enable_thinking ? 'On' : 'Off'
+
+export const byteToText = (r: Row) =>
+  Number.isFinite(r.ttfb) && Number.isFinite(r.ttft) && r.ttft >= r.ttfb
+    ? r.ttft - r.ttfb
+    : null
+
+export function stats(rows: Row[], p: Plan) {
+  const r = rows.filter((a) => a.phase === 'measure'),
+    ok = r.filter((a) => a.status === 'ok')
+  const seconds = windowMs(r) / 1000
+  const ttft = dist(ok, 'ttft'),
+    latency = dist(ok, 'latency'),
+    tpot = dist(ok, 'tpot')
+  // A completed window with only failures delivered zero successful tokens.
+  const out = r.length && !ok.length ? 0 : known(ok, (r) => r.output_tokens),
+    input = known(r, (r) => r.input_tokens),
+    cached = known(r, (r) => r.cached_tokens)
+  const pass = known(ok, (row) => {
+    const result = latencyResult(row, p)
+    return result === 'unknown' ? null : Number(result === 'pass')
+  })
+  const recall = ok.filter((r) => r.accuracy != null)
+  const actual = dist(ok, 'output_tokens')
+  const promptRates = ok.map(promptMetrics)
+  const reached =
+    p.target_output && actual.count
+      ? ok.filter((r) => Number.isFinite(r.output_tokens) && r.output_tokens >= p.target_output!)
+          .length
+      : null
+  return {
+    prompt: dist(promptRates, 'prompt'),
+    inputRate: dist(promptRates, 'inputRate'),
+    unknownCache: promptRates.some((v) => v.unknownCache),
+    actual,
+    reached,
+    r,
+    ok,
+    seconds,
+    ttfb: dist(ok, 'ttfb'),
+    byteToText: dist(ok.map((r) => ({ gap: byteToText(r) })), 'gap'),
+    ttft,
+    tpot,
+    latency,
+    out,
+    input,
+    cached,
+    completion: known(r, (r) => r.completion_tokens),
+    cost: known(rows, (r) => r.cost?.total),
+    rate: seconds && out != null ? out / seconds : null,
+    rps: seconds ? ok.length / seconds : null,
+    good: seconds && !ok.length ? 0 : seconds && pass != null ? pass / seconds : null,
+    hit: input && cached != null ? (cached / input) * 100 : null,
+    accuracy: recall.length ? (100 * sum(recall, (r) => +r.accuracy)) / recall.length : null,
+  }
+}
+export function groups(rows: Row[], p: Plan) {
+  const groups = new Map<number, Row[]>()
+  for (const r of rows) {
+    if (!groups.has(r.group)) groups.set(r.group, [])
+    groups.get(r.group)!.push(r)
+  }
+  return [...groups]
+    .sort(([a], [b]) => a - b)
+    .map(([n, records]) => ({
+      n,
+      level: records[0].concurrency,
+      target: records[0].target,
+      records,
+      ...stats(records, p),
+    }))
+}
+export function bestGroup(all: ReturnType<typeof groups>) {
+  return all.reduce<(typeof all)[number] | undefined>(
+    (best, group) => ((group.good ?? 0) > (best?.good ?? 0) ? group : best),
+    undefined,
+  )
+}
+export function download(name: string, text: string, type: string) {
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(new Blob([text], { type }))
+  a.download = name
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000)
+}
+export function reportJson(r: Run) {
+  return r.legacy?.raw ?? JSON.stringify({ ...r, schema_version: 2 })
+}
+export async function save(r: Run, format: string) {
+  const name = 'inferbench-' + r.id + '.' + format
+  const data = reportJson(r)
+  if (format === 'json') return download(name, data, 'application/json')
+  if (format === 'csv') {
+    const flat = r.rows.map(({ cost, clockOffset, response, ...a }) => ({
+      ...a,
+      byte_to_text_ms: byteToText(a),
+      ...Object.fromEntries(Object.entries(cost || {}).map(([k, v]) => ['cost_' + k, v])),
+    })) as Row[]
+    const fields = [...new Set(flat.flatMap(Object.keys))]
+    const cell = (v: unknown) =>
+      '"' +
+      String(v ?? '')
+        .replace(/^[\s]*[=+\-@]/, "'$&")
+        .replaceAll('"', '""') +
+      '"'
+    return download(
+      name,
+      [fields.join(','), ...flat.map((row) => fields.map((f) => cell(row[f])).join(','))].join(
+        '\r\n',
+      ),
+      'text/csv',
+    )
+  }
+  const [css, js] = await Promise.all(
+    ['/app.css', '/app.js'].map((path) => fetch(path).then((res) => res.text())),
+  )
+  download(
+    name,
+    '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>InferBench report</title><style>' +
+      css +
+      '</style><div id="root"></div><script type="application/json" id="report">' +
+      data.replaceAll('<', '\\u003c') +
+      '</script><script>window.__DEFAULTS__=' +
+      JSON.stringify(r.legacy ? r.plan : null).replaceAll('<', '\\u003c') +
+      ';window.__REPORT__=JSON.parse(document.getElementById("report").textContent)</script><script type="module">' +
+      js.replace(/<\/script/gi, '<\\/script') +
+      '</script>',
+    'text/html',
+  )
+}
+export function demo(defaults: Plan): Run {
+  const plan = {
+    ...defaults,
+    provider: 'Example',
+    name: 'Concurrency sweep',
+    base_url: '',
+    model: 'Sample model',
+    requests: 24,
+    mode: 'parallel',
+    target_output: 120,
+    monitor: false,
+    max_output: 128,
+    levels: [1, 2, 4, 8, 16, 32],
+    lengths: [2048],
+    prices: { ...defaults.prices, enabled: true, input: 1.2, cached: 0.3, write: 1.2, output: 4 },
+  }
+  const rows: Row[] = []
+  let offset = 0
+  plan.levels.forEach((c, i) => {
+    const tt = [126, 151, 174, 233, 312, 548][i],
+      t = [16, 17, 18, 21, 25, 37][i]
+    for (let j = 0; j < 24; j++) {
+      const ttft = tt * (1 + Math.sin(j * 3.1 + i) / 5),
+        tpot = t * (1 + Math.cos(j / 3) / 12),
+        output = 112 + (j % 12)
+      const start_ms = offset + Math.floor(j / c) * (tt * 1.25 + 134 * t),
+        latency = ttft + tpot * (output - 1) + 10
+      const cached = j === 0 ? 0 : 1536,
+        input = (2048 - cached) * 1.2e-6,
+        read = cached * 0.3e-6,
+        gen = output * 4e-6
+      rows.push({
+        status: 'ok',
+        phase: 'measure',
+        group: i + 1,
+        target: 2048,
+        target_output: plan.target_output,
+        target_met: output >= plan.target_output!,
+        target_delta: output - plan.target_output!,
+        finish_reason: 'stop',
+        output_source: 'provider',
+        cap: 128,
+        index: j + 1,
+        variant: j ? 'Repeat' : 'First use',
+        turn: 1,
+        concurrency: c,
+        start_ms,
+        end_ms: start_ms + latency,
+        ttft,
+        latency,
+        tpot,
+        ttfb: ttft - 12,
+        output_tokens: output,
+        input_tokens: 2048,
+        completion_tokens: output,
+        reasoning_tokens: 0,
+        cached_tokens: cached,
+        cache_write_tokens: 0,
+        longest_gap_ms: tpot * 1.6,
+        cost: {
+          total: input + read + gen,
+          input,
+          cached: read,
+          write: 0,
+          output: gen,
+          reasoning: 0,
+          saved: cached * 0.9e-6,
+        },
+      })
+    }
+    offset = Math.max(...rows.map((r) => r.end_ms))
+  })
+  return {
+    id: 0,
+    plan,
+    state: 'sample',
+    detail: 'Illustrative data',
+    active: 0,
+    elapsed: offset / 1000,
+    rows,
+    samples: [],
+    preview: { measured: rows.length },
+    tokens: 0,
+    spend: 0,
+    hourly: 0,
+  }
+}
+const statuses = ['ok', 'timeout', 'rate_limit', 'http_error', 'stream_error', 'empty', 'cancelled']
+const positive = (v: number) => Number.isSafeInteger(v) && v > 0
+const time = (v: number) => Number.isFinite(v) && v >= 0
+const count = (v: number | null) => v === null || v === 0 || positive(v)
+
+export function validateV1(v: Row) {
+  if (
+    v?.schema_version !== 1 ||
+    !Array.isArray(v.steps) ||
+    !v.steps.length ||
+    v.steps.length > 64 ||
+    ![v.model, v.workload].every((s) => typeof s === 'string' && s.trim() && s.length <= 128) ||
+    !['simulated', 'measured'].includes(v.source) ||
+    !['simulated', 'provider', 'tokenizer', 'unknown'].includes(v.token_source) ||
+    (v.source === 'simulated') !== (v.token_source === 'simulated')
+  )
+    throw new Error('Expected an InferBench v1 report with a model, workload and 1–64 steps.')
+  let previous = 0
+  for (const step of v.steps) {
+    if (
+      !positive(step?.concurrency) ||
+      step.concurrency <= previous ||
+      !Array.isArray(step.requests) ||
+      !step.requests.length
+    )
+      throw new Error('Each step needs requests and increasing concurrency.')
+    previous = step.concurrency
+    for (const [i, r] of step.requests.entries()) {
+      if (
+        !r ||
+        !statuses.includes(r.status) ||
+        !time(r.start_ms) ||
+        !time(r.end_ms) ||
+        r.start_ms >= r.end_ms ||
+        !count(r.input_tokens) ||
+        !count(r.output_tokens) ||
+        (r.status === 'ok' && r.output_tokens === 0) ||
+        (r.longest_gap_ms != null && !time(r.longest_gap_ms)) ||
+        (r.http_status != null && (!positive(r.http_status) || r.http_status > 599)) ||
+        (v.token_source === 'unknown' && (r.input_tokens !== null || r.output_tokens !== null)) ||
+        !(
+          (r.first_ms === null && r.last_ms === null) ||
+          (time(r.first_ms) &&
+            time(r.last_ms) &&
+            r.start_ms <= r.first_ms &&
+            r.first_ms <= r.last_ms &&
+            r.last_ms <= r.end_ms)
+        ) ||
+        (r.first_chunk_tokens !== null &&
+          (!positive(r.first_chunk_tokens) ||
+            r.first_ms === null ||
+            r.output_tokens === null ||
+            r.first_chunk_tokens > r.output_tokens))
+      )
+        throw new Error('Invalid request ' + (i + 1) + ' at concurrency ' + step.concurrency)
+    }
+  }
+  return v
+}
+
+export function imported(v: Row, defaults: Plan, raw?: string): Run {
+  if (
+    v?.schema_version === 2 &&
+    Array.isArray(v.rows) &&
+    v.plan?.prices &&
+    Array.isArray(v.samples)
+  )
+    return v as Run
+  validateV1(v)
+  const { steps, ...config } = v
+  const plan: Plan = {
+    ...defaults,
+    base_url: '',
+    model: v.model,
+    target_output: null,
+    name: v.workload,
+    mode: 'unique',
+    monitor: false,
+    max_output: v.generation?.max_output_tokens ?? null,
+    enable_thinking: v.generation?.enable_thinking ?? null,
+    save_responses: v.generation?.save_responses ?? false,
+    lengths: v.generation?.input_tokens ? [v.generation.input_tokens] : [],
+    ttft: positive(v.targets?.ttft_ms) ? v.targets.ttft_ms : 500,
+    tpot: positive(v.targets?.tpot_ms) ? v.targets.tpot_ms : 40,
+    levels: steps.map((s: Row) => s.concurrency),
+  }
+  // A v1 clock starts over for each step. Keep raw timestamps in request details
+  // and concatenate the measured windows only for whole-run throughput.
+  let elapsedMs = 0
+  const rows: Row[] = steps.flatMap((s: Row, i: number) => {
+    const offset =
+      elapsedMs - s.requests.reduce((n: number, r: Row) => Math.min(n, r.start_ms), Infinity)
+    elapsedMs += windowMs(s.requests)
+    return s.requests.map((r: Row, j: number) => ({
+      ...r,
+      phase: 'measure',
+      group: i + 1,
+      index: j + 1,
+      target: v.generation?.input_tokens ?? null,
+      concurrency: s.concurrency,
+      cap: v.generation?.max_output_tokens ?? null,
+      variant: v.generation?.source ?? 'Imported',
+      latency: r.end_ms - r.start_ms,
+      clockOffset: offset,
+      ttfb: r.first_byte_ms != null ? r.first_byte_ms - r.start_ms : null,
+      byte_to_text_ms: r.first_byte_ms != null && r.first_ms != null ? r.first_ms - r.first_byte_ms : null,
+      ttft: r.first_ms != null ? r.first_ms - r.start_ms : null,
+      tpot:
+        r.first_chunk_tokens != null &&
+        r.output_tokens > r.first_chunk_tokens &&
+        r.last_ms > r.first_ms
+          ? (r.last_ms - r.first_ms) / (r.output_tokens - r.first_chunk_tokens)
+          : null,
+    }))
+  })
+  return {
+    legacy: { raw: raw ?? JSON.stringify(v), config },
+    id: Date.now(),
+    state: 'imported',
+    detail: v.source === 'simulated' ? 'Simulated v1 report' : 'CLI report v1',
+    plan,
+    active: 0,
+    elapsed: elapsedMs / 1000,
+    rows,
+    samples: [],
+    preview: { measured: rows.length },
+    tokens: 0,
+    spend: 0,
+    hourly: 0,
+  }
+}
