@@ -80,6 +80,21 @@ if (embedded !== undefined) {
   }
 }
 const reportRoute = (m?: Meta) => (m ? (m.shared ? 'agent-report/' : 'report/') + m.id : '')
+
+// A terminal live patch can arrive before the transaction containing the
+// completed trial summaries and energy estimates is visible to the browser.
+async function completedReport(id: number): Promise<Run> {
+  for (const wait of [0, 150, 500, 1000]) {
+    if (wait) await new Promise((resolve) => window.setTimeout(resolve, wait))
+    try {
+      return await api('report/' + id)
+    } catch {
+      // Preserve the last live snapshot when the store is unavailable.
+    }
+  }
+  throw new Error('The full report is unavailable. Showing the last live snapshot.')
+}
+
 function Comparison({ saved, notify }: { saved: Meta[]; notify: (s: string) => void }) {
   const [a, chooseA] = useState(reportRoute(saved[1])),
     [b, chooseB] = useState(reportRoute(saved[0]))
@@ -130,10 +145,17 @@ function Comparison({ saved, notify }: { saved: Meta[]; notify: (s: string) => v
       'P95 first visible token (ms)': s.ttft.p95,
       'P50 byte to text (ms)': s.byteToText.p50,
       'P95 latency (ms)': s.latency.p95,
+      'P95 to last text (ms)': s.contentLatency.p95,
+      'P50 stream tail (ms)': s.streamTail.p50,
+      'P50 tok/s to last text per request': s.contentRate.p50,
       'P50 per token (ms)': s.tpot.p50,
+      'P50 estimated per token (ms)': s.estimatedTpot.p50,
       'Good requests/s': s.good,
       'Cache read %': s.hit,
-      'Recall %': s.accuracy,
+      'Recall %': r.plan.mode === 'retention' ? s.accuracy : null,
+      'Graded accuracy %': s.gradedAccuracy,
+      'Dropped arrivals': r.rows.filter((v) => v.phase === 'drop').length,
+      'Energy per output token (J)': r.energy?.joules_per_token,
       'Total USD': s.cost == null ? null : s.cost + r.hourly,
     }
   })
@@ -165,7 +187,8 @@ function Comparison({ saved, notify }: { saved: Meta[]; notify: (s: string) => v
                   r.plan.model +
                   ' · ' +
                   modes[r.plan.mode] +
-                  ' · Thinking ' + thinkingLabel(r.plan) +
+                  ' · Thinking ' +
+                  thinkingLabel(r.plan) +
                   ' · ' +
                   r.plan.lengths.join('/') +
                   ' tokens · ' +
@@ -191,7 +214,12 @@ function Comparison({ saved, notify }: { saved: Meta[]; notify: (s: string) => v
               series={rows.map((v, i) => ({
                 name: i ? 'Candidate' : 'Baseline',
                 bar: true,
-                data: [v['P50 first byte (ms)'], v['P50 first visible token (ms)'], v['P95 first visible token (ms)'], v['P95 latency (ms)']],
+                data: [
+                  v['P50 first byte (ms)'],
+                  v['P50 first visible token (ms)'],
+                  v['P95 first visible token (ms)'],
+                  v['P95 latency (ms)'],
+                ],
               }))}
               unit="ms"
             />
@@ -212,6 +240,38 @@ function Comparison({ saved, notify }: { saved: Meta[]; notify: (s: string) => v
               })}
             />
           </Panel>
+          {runs.some((run) => run.experiment?.groups.some((group) => group.trials.length > 1)) && (
+            <Panel
+              title="Repeated trials"
+              subtitle="Requests per second by workload, excluding cooldowns"
+            >
+              <Table
+                heads={[
+                  'Run',
+                  'Input target',
+                  'Concurrency',
+                  'Trials',
+                  'Mean req/s',
+                  '95% interval',
+                  'Qualified',
+                ]}
+                rows={runs.flatMap((run, i) =>
+                  (run.experiment?.groups ?? []).map((group) => {
+                    const rate = group.request_rate
+                    return [
+                      i ? 'Candidate' : 'Baseline',
+                      num(group.target),
+                      group.concurrency,
+                      group.trials.length,
+                      num(rate.mean, 3),
+                      rate.low == null ? '—' : num(rate.low, 3) + ' – ' + num(rate.high, 3),
+                      group.qualified ? 'Yes' : 'No',
+                    ]
+                  }),
+                )}
+              />
+            </Panel>
+          )}
         </>
       )}
     </>
@@ -311,7 +371,16 @@ function App() {
       change(r)
       if (!active(r)) {
         inspect(r)
-        reload().catch(handle)
+        const done = r.experiment ? Promise.resolve(r) : completedReport(r.id)
+        done
+          .then((saved) => {
+            if (last.current !== r) return
+            last.current = saved
+            change(saved)
+            inspect((view) => (view === r ? saved : view))
+          })
+          .catch(handle)
+          .finally(() => reload().catch(handle))
       } else if (!active(prev)) inspect(null)
     }
     return () => es.close()
@@ -497,6 +566,8 @@ function App() {
                   config({
                     ...boot!.defaults,
                     ...run.plan,
+                    hooks: undefined,
+                    routes: undefined,
                     target_output: run.plan.target_output ?? null,
                     key: '',
                   })
@@ -525,6 +596,7 @@ function App() {
                   notify={notify}
                   busy={busy}
                   onStart={() => {
+                    set((draft) => draft && { ...draft, hooks: undefined, routes: undefined })
                     inspect(null)
                     go(live)
                   }}
@@ -599,9 +671,9 @@ function App() {
                   <Panel title="Local storage & privacy">
                     <p>
                       The runner stores history and presets in SQLite on this machine. Keys stay in
-                      memory. Save model responses includes replies in history and HTML/JSON exports.
-                      Advanced text saving also retains prompts, stop sequences and provider options. URLs and model IDs remain in
-                      snapshots.
+                      memory. Save model responses includes replies in history and HTML/JSON
+                      exports. Advanced text saving also retains prompts, stop sequences and
+                      provider options. URLs and model IDs remain in snapshots.
                     </p>
                     <p>
                       Uploaded tokenizer files stay on this machine. Input counts exclude chat
@@ -760,7 +832,13 @@ function RunLink({ id }: { id: number }) {
               samples: prev.samples.concat(patch.samples),
             },
       )
-      if (!active(patch)) stream.close()
+      if (!active(patch)) {
+        stream.close()
+        if (!patch.experiment)
+          completedReport(id)
+            .then(setRun)
+            .catch((e) => notify(e.message))
+      }
     }
     return () => stream.close()
   }, [id])

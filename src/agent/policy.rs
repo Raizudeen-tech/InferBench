@@ -1,4 +1,4 @@
-//! Only user-managed profiles can bind credentials, prices or larger workloads.
+//! Only user-approved profiles can bind credentials, prices or larger workloads.
 use super::Fault;
 use crate::{
     engine::{self, Studio},
@@ -110,7 +110,7 @@ impl Target {
             );
             return profiles(home)?
                 .remove(name)
-                .context("Unknown profile. Ask the user to configure profiles.toml");
+                .context("Unknown profile. Use list_profiles and set up a user-approved profile in profiles.toml");
         }
         let provider = self.provider.as_deref().unwrap_or("OpenAI compatible");
         let ollama = provider == "Ollama";
@@ -219,6 +219,8 @@ macro_rules! settings {
     }
 }
 settings! {
+    experiment: crate::experiment::ExperimentPlan => {},
+    traffic: crate::traffic::TrafficSpec => {},
     mode: String => {"enum":["unique","sweep","progressive","generated","retention","identical","shared","mutate","expiry","pressure","parallel"]},
     lengths: Vec<usize> => {"description":"Input token targets, e.g. [512] or [100000,200000]. Leave room for formatting and completion.","minItems":1,"maxItems":64,"items":{"type":"integer","minimum":1,"maximum":2000000}},
     levels: Vec<usize> => {"description":"Concurrency levels, e.g. [1,2,4].","minItems":1,"maxItems":64,"items":{"type":"integer","minimum":1,"maximum":256}},
@@ -237,6 +239,9 @@ settings! {
     window: usize => {"maximum":2000000},
     stream: bool => {},
     usage: bool => {"description":"Request streaming usage."},
+    continuous_usage: bool => {"description":"Ask compatible streaming chat servers for cumulative usage on each chunk."},
+    no_reuse: bool => {"description":"Use fresh HTTP/1.1 connections for each request."},
+    session_header: bool => {"description":"Send a generated X-InferBench-Session identifier per conversation."},
     logprobs: bool => {},
     seed: Option<u32> => {},
     temperature: f64 => {"minimum":0,"maximum":2},

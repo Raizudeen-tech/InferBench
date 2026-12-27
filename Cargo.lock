@@ -970,6 +970,8 @@ dependencies = [
  "clap",
  "futures-util",
  "getrandom 0.4.4",
+ "hyper-util",
+ "native-tls",
  "reqwest",
  "rmcp",
  "rusqlite",
@@ -980,7 +982,10 @@ dependencies = [
  "sysinfo",
  "tokenizers",
  "tokio",
+ "tokio-native-tls",
  "toml",
+ "tower-layer",
+ "tower-service",
  "windows-sys 0.61.2",
 ]
 

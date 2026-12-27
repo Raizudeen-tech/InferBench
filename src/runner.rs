@@ -1,6 +1,7 @@
 use crate::{
     config::{Config, Load, Targets, Workload},
     metrics::{Request, Summary},
+    providers::Protocol,
     stream::Decoder,
 };
 use anyhow::{Context, Result, ensure};
@@ -50,7 +51,7 @@ fn client(cfg: &Config) -> Result<Client> {
         value.set_sensitive(true);
         headers.insert(header::AUTHORIZATION, value);
     }
-    Ok(Client::builder()
+    Ok(crate::network::instrument(Client::builder())
         .default_headers(headers)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(cfg.load.timeout_seconds))
@@ -94,9 +95,15 @@ pub async fn list_models(cfg: &Config, chat: &Url) -> Result<()> {
 }
 
 // Classify a bounded error body, never copy server text or prompts into logs/reports.
-async fn not_found(response: &mut reqwest::Response) -> &'static str {
+async fn not_found(
+    response: &mut reqwest::Response,
+    r: &mut Request,
+    origin: Instant,
+) -> &'static str {
     let mut bytes = Vec::new();
-    while let Ok(Some(chunk)) = response.chunk().await {
+    while let Ok(chunk) = response.chunk().await {
+        observe_body_read(r, now(origin), chunk.as_ref().map(|bytes| bytes.len()));
+        let Some(chunk) = chunk else { break };
         if bytes.len() + chunk.len() > 8192 {
             return "http_404";
         }
@@ -150,6 +157,14 @@ fn now(origin: Instant) -> f64 {
     origin.elapsed().as_secs_f64() * 1000.
 }
 
+fn observe_body_read(r: &mut Request, at: f64, bytes: Option<usize>) {
+    if let Some(bytes) = bytes.filter(|n| *n > 0) {
+        r.received_bytes += bytes;
+        r.first_byte_ms.get_or_insert(at);
+    }
+    r.receive_ms = r.first_byte_ms.map(|first| at - first);
+}
+
 pub async fn measure_mode(
     client: &Client,
     url: &Url,
@@ -159,13 +174,54 @@ pub async fn measure_mode(
     streaming: bool,
     capture: bool,
 ) -> Request {
-    let builder = client.post(url.clone()).body(body);
+    measure_prefill(
+        client,
+        url,
+        body,
+        origin,
+        if ollama {
+            Protocol::Ollama
+        } else {
+            Protocol::Chat
+        },
+        streaming,
+        capture,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn measure_prefill(
+    client: &Client,
+    url: &Url,
+    body: Vec<u8>,
+    origin: Instant,
+    protocol: Protocol,
+    streaming: bool,
+    capture: bool,
+    mut permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    session: Option<&str>,
+) -> Request {
+    let sent_bytes = body.len();
+    let mut builder = client.post(url.clone()).body(body);
+    if let Some(id) = session {
+        builder = builder.header("X-InferBench-Session", id);
+    }
+    let ollama = protocol == Protocol::Ollama;
     let mut r = Request {
         start_ms: now(origin),
+        sent_bytes,
         ..Request::default()
     };
     let outcome = async {
-        let mut response = builder.send().await.map_err(|e| {
+        let (result, setup) = crate::network::observe(builder.send()).await;
+        r.dns_ms = setup.dns;
+        r.connect_ms = setup.connect;
+        r.tcp_connect_ms = setup.tcp_connect;
+        r.connection_reused = setup.connection_reused;
+        let mut response = result.map_err(|e| {
             if e.is_timeout() {
                 ("timeout", "send_timeout")
             } else if e.is_connect() {
@@ -175,9 +231,13 @@ pub async fn measure_mode(
             }
         })?;
         let status = response.status();
+        let elapsed = now(origin) - r.start_ms;
+        r.headers_ms = Some(elapsed);
+        r.send_wait_ms = r.without_connect(elapsed);
+        r.server_wait_ms = r.send_wait_ms;
         r.http_status = Some(status.as_u16());
         if status.as_u16() == 404 {
-            return Err(("http_error", not_found(&mut response).await));
+            return Err(("http_error", not_found(&mut response, &mut r, origin).await));
         }
         if status.as_u16() == 429 {
             return Err(("rate_limit", "http_429"));
@@ -186,6 +246,7 @@ pub async fn measure_mode(
             return Err(("http_error", "http_status"));
         }
         let mut parser = Decoder::default();
+        parser.protocol = protocol;
         parser.capture = capture;
         let mut data = Vec::new();
         loop {
@@ -197,15 +258,18 @@ pub async fn measure_mode(
                 }
             })?;
             let at = now(origin);
+            observe_body_read(&mut r, at, bytes.as_ref().map(|bytes| bytes.len()));
             match bytes {
                 Some(bytes) => {
-                    r.first_byte_ms.get_or_insert(at);
                     if ollama {
                         if parser
                             .ollama(&bytes, at, &mut r)
                             .map_err(|e| ("stream_error", e))?
                         {
                             break;
+                        }
+                        if r.first_ms.is_some() {
+                            permit.take();
                         }
                         continue;
                     }
@@ -221,6 +285,9 @@ pub async fn measure_mode(
                         .map_err(|reason| ("stream_error", reason))?
                     {
                         break;
+                    }
+                    if r.first_ms.is_some() {
+                        permit.take();
                     }
                 }
                 None => {
@@ -246,7 +313,7 @@ pub async fn measure_mode(
                 }
             }
         }
-        if r.first_ms.is_none() {
+        if r.first_ms.is_none() && !protocol.retrieval() {
             return Err((
                 "empty",
                 if r.finish_reason == Some("length") {
@@ -262,12 +329,19 @@ pub async fn measure_mode(
     }
     .await;
     r.end_ms = now(origin);
+    r.headers_to_body_ms = r
+        .ttfb()
+        .zip(r.headers_ms)
+        .map(|(first, headers)| first - headers);
+    r.ttfb_after_connect_ms = r.ttfb().and_then(|ms| r.without_connect(ms));
+    r.latency_after_connect_ms = r.without_connect(r.latency());
     if !streaming {
         r.first_ms = None;
         r.last_ms = None;
         r.first_chunk_tokens = None;
         r.content_events = 0;
     }
+    r.ttft_after_connect_ms = r.ttft().and_then(|ms| r.without_connect(ms));
     match outcome {
         Ok(()) => {
             r.status = "ok";
@@ -288,16 +362,26 @@ async fn phase(
     bodies: Vec<Vec<u8>>,
     level: usize,
     save_for: Option<usize>,
+    counter: &crate::workload::Counter,
 ) -> Vec<Request> {
     let origin = Instant::now();
     let mut requests = stream::iter(bodies)
         .map(|body| async move {
-            let mut r =
-                measure_mode(client, url, body, origin, false, true, save_for.is_some()).await;
+            let mut r = measure_mode(
+                client,
+                url,
+                body,
+                origin,
+                false,
+                true,
+                save_for.is_some() || counter.0.is_some(),
+            )
+            .await;
+            r.finish_metrics(counter);
             if let Some(attempts) = save_for {
                 r.save_response(attempts);
-                r.text = String::new();
             }
+            r.text = String::new();
             r
         })
         .buffer_unordered(level)
@@ -307,7 +391,12 @@ async fn phase(
     requests
 }
 
-pub async fn run<'a>(cfg: &'a Config, url: Url, prompts: &[String]) -> Result<Report<'a>> {
+pub async fn run<'a>(
+    cfg: &'a Config,
+    url: Url,
+    prompts: &[String],
+    counter: &crate::workload::Counter,
+) -> Result<Report<'a>> {
     let client = client(cfg)?;
     let load = &cfg.load;
     let mut steps = Vec::new();
@@ -334,7 +423,7 @@ pub async fn run<'a>(cfg: &'a Config, url: Url, prompts: &[String]) -> Result<Re
             warm.len(),
             jobs.len()
         );
-        let warmup = phase(&client, &url, warm, level, None).await;
+        let warmup = phase(&client, &url, warm, level, None, &Default::default()).await;
         if let Some(r) = warmup.iter().find(|r| r.status != "ok") {
             explain_failure(r, cfg);
             eprintln!(
@@ -350,7 +439,7 @@ pub async fn run<'a>(cfg: &'a Config, url: Url, prompts: &[String]) -> Result<Re
             .workload
             .save_responses
             .then_some(load.levels.len() * load.requests_per_level);
-        let requests = phase(&client, &url, jobs, level, save_for).await;
+        let requests = phase(&client, &url, jobs, level, save_for, counter).await;
         counts |= requests
             .iter()
             .any(|r| r.input_tokens.is_some() || r.output_tokens.is_some());
@@ -376,7 +465,13 @@ pub async fn run<'a>(cfg: &'a Config, url: Url, prompts: &[String]) -> Result<Re
     Ok(Report {
         schema_version: 1,
         source: "measured",
-        token_source: if counts { "provider" } else { "unknown" },
+        token_source: if counter.0.is_some() {
+            "tokenizer"
+        } else if counts {
+            "provider"
+        } else {
+            "unknown"
+        },
         model: &cfg.target.model,
         workload: &cfg.name,
         seed: cfg.seed,

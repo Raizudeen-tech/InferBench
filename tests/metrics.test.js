@@ -32,9 +32,28 @@ test("excludes bundled first tokens and the final protocol tail from decode time
   assert.equal(result.byteToText.p50, 50);
   assert.equal(result.ttft.p50, 100);
   assert.equal(result.latency.p50, 550);
+  assert.equal(result.contentLatency.p50, 500);
+  assert.equal(result.streamTail.p50, 50);
+  assert.equal(result.contentRate.p50, 24);
+  assert.equal(result.estimatedTpot.p50, null);
   assert.equal(result.tpot.p50, 40);
   assert.equal(1000 / result.tpot.p50, 25);
   assert.deepEqual(result.outcomes, ["pass"]);
+});
+
+test("old streams without first-chunk counts get a separate estimate and no target credit", async () => {
+  const row = { ...request, first_chunk_tokens: null };
+  const result = await summarize(row);
+  assert.equal(result.tpot.p50, null);
+  assert.equal(result.estimatedTpot.p50, 400 / 11);
+  assert.equal(result.good, null);
+  assert.deepEqual(result.outcomes, ["unknown"]);
+  const { deliveryMetrics } = await studio;
+  for (const change of [
+    { status: "timeout" }, { stream_metadata: { tools: true } }, { first_ms: null },
+    { output_tokens: 1 }, { output_tokens: null }, { last_ms: 200 }, { end_ms: 599 },
+  ]) assert.equal(deliveryMetrics({ ...row, ...change }).estimated_tpot_ms, null);
+  assert.equal(deliveryMetrics({ ...row, last_ms: row.end_ms }).stream_tail_ms, 0);
 });
 
 test("byte to text is a paired duration, including zero gaps and excluding missing times", async () => {

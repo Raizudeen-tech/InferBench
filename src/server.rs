@@ -106,6 +106,8 @@ async fn report(State(s): App, Path(id): Path<u64>) -> Api {
     Ok(Json(serde_json::from_str(&data).map_err(internal)?))
 }
 async fn preset(State(s): App, Json(mut p): Json<Plan>) -> Api {
+    p.hooks = Default::default();
+    p.routes.clear();
     engine::prepare(&s.dir, &mut p).map_err(bad)?;
     let safe = p.public();
     s.db.lock()
@@ -199,7 +201,16 @@ fn read(s: &Studio, c: &mut Cursor) -> Value {
             ..Default::default()
         };
     }
-    let v = job.snapshot(c.rows, c.samples, full);
+    let mut v = job.snapshot(c.rows, c.samples, full);
+    if full
+        && matches!(
+            v["state"].as_str(),
+            Some("completed" | "failed" | "stopped" | "limited")
+        )
+    {
+        crate::experiment::annotate(&mut v, &job.p);
+        v["energy"] = crate::sensors::energy(&v);
+    }
     c.rows += v["rows"].as_array().unwrap().len();
     c.samples += v["samples"].as_array().unwrap().len();
     v
@@ -310,7 +321,7 @@ async fn progress(State(s): App) -> Api {
     Ok(Json(
         json!({"id":job.id,"model":job.p.model,"state":l.state,"detail":l.detail,
         "elapsed":if l.elapsed>0.{l.elapsed}else{job.time()},"active":l.active,
-        "attempts":l.rows.len(),"planned_attempts":job.preview["attempts"],
+        "attempts":l.rows.iter().filter(|r|r["phase"]!="drop").count(),"planned_attempts":job.preview["attempts"],
         "successful":l.rows.iter().filter(|r| r["phase"] == "measure" && r["status"]=="ok").count(),
         "measured":l.rows.iter().filter(|r| r["phase"] == "measure").count()}),
     ))
