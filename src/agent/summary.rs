@@ -1,5 +1,5 @@
 //! Studio's measured window includes failed requests. Costs include every phase.
-use crate::metrics::dist;
+use crate::metrics::{diagnostics::StreamTiming, dist};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -40,14 +40,10 @@ fn stats(rows: &[&Value], p: &Value) -> Value {
     };
     let pass = ok
         .iter()
-        .map(|r| {
-            let (ttft, tpot) = (r["ttft"].as_f64()?, r["tpot"].as_f64()?);
-            Some(usize::from(
-                ttft <= p["ttft"].as_f64()? && tpot <= p["tpot"].as_f64()?,
-            ))
-        })
+        .map(|r| crate::experiment::meets_report_limits(r, p).map(usize::from))
         .sum::<Option<usize>>();
     let distribution = |k: &str| dist(ok.iter().filter_map(|r| r[k].as_f64()));
+    let delivery: Vec<_> = ok.iter().map(|r| StreamTiming::from_row(r)).collect();
     let visible = distribution("output_tokens");
     let reached = p["target_output"]
         .as_u64()
@@ -59,6 +55,7 @@ fn stats(rows: &[&Value], p: &Value) -> Value {
         });
     let cost = rows
         .iter()
+        .filter(|r| r["phase"] != "drop")
         .map(|r| r["cost"]["total"].as_f64())
         .sum::<Option<f64>>()
         .filter(|_| !rows.is_empty());
@@ -74,8 +71,18 @@ fn stats(rows: &[&Value], p: &Value) -> Value {
     }
     let cached = tokens(&measured, "cached_tokens");
     let input = tokens(&measured, "input_tokens");
-    let recall: Vec<_> = ok.iter().filter_map(|r| r["accuracy"].as_bool()).collect();
-    json!({"measured":measured.len(),"successful":ok.len(),"failures":failures,
+    let recall: Vec<_> = ok
+        .iter()
+        .filter(|r| r["grader"].is_null())
+        .filter_map(|r| r["accuracy"].as_bool())
+        .collect();
+    let mut grades = BTreeMap::new();
+    for row in &measured {
+        if let Some(grade) = row["grade"].as_str() {
+            *grades.entry(grade).or_insert(0usize) += 1;
+        }
+    }
+    json!({"measured":measured.len(),"successful":ok.len(),"failures":failures,"grades":grades,
         "cached_tokens":cached,"cache_read_pct":cached.zip(input).filter(|(_,n)| *n>0).map(|(hits,n)|100.*hits as f64/n as f64),
         "recall_pct":(!recall.is_empty()).then(||100.*recall.iter().filter(|v|**v).count() as f64 / recall.len() as f64),
         "success_pct":(!measured.is_empty()).then(||100.*ok.len() as f64/measured.len() as f64),
@@ -91,6 +98,10 @@ fn stats(rows: &[&Value], p: &Value) -> Value {
         "reasoning_tokens_per_second":distribution("reasoning_tokens_per_second"),
         "estimated_reasoning_tokens_per_second":distribution("estimated_reasoning_tokens_per_second"),
         "tpot_ms":distribution("tpot"),"latency_ms":distribution("latency"),
+        "estimated_tpot_ms":dist(delivery.iter().filter_map(|d|d.estimated_tpot_ms)),
+        "content_latency_ms":dist(delivery.iter().filter_map(|d|d.content_latency_ms)),
+        "stream_tail_ms":dist(delivery.iter().filter_map(|d|d.stream_tail_ms)),
+        "content_output_tok_per_sec":dist(delivery.iter().filter_map(|d|d.content_output_tok_per_sec)),
         "prompt_tokens_per_second":distribution("prompt_tokens_per_second"),
         "prompt_cache_unknown_samples":ok.iter().filter(|r|r["prompt_rate_source"]=="ollama_cache_unknown").count(),
         "input_tokens_per_ttft_second":distribution("input_tokens_per_ttft_second"),
@@ -121,6 +132,34 @@ pub fn summarize(run: &Value) -> Value {
         }
     }
     let mut summary = stats(&rows, p);
+    let dropped = rows.iter().filter(|r| r["phase"] == "drop").count();
+    summary["dropped"] = json!(dropped);
+    summary["dispatch_lag_ms"] = json!(dist(
+        rows.iter()
+            .filter(|r| r["phase"] == "measure")
+            .filter_map(|r| r["dispatch_lag_ms"].as_f64())
+    ));
+    for key in [
+        "first_generated_ms",
+        "second_chunk_ms",
+        "first_gap_ms",
+        "visible_decode_ms",
+        "full_decode_ms",
+        "headers_ms",
+        "dns_ms",
+        "connect_ms",
+        "receive_ms",
+        "server_wait_ms",
+        "draft_acceptance_pct",
+        "e2e_output_tok_per_sec",
+    ] {
+        summary[key] = json!(dist(
+            rows.iter()
+                .filter(|r| r["phase"] == "measure" && r["status"] == "ok")
+                .filter_map(|r| r[key].as_f64())
+        ));
+    }
+    summary["energy"] = run["energy"].clone();
     summary["total_cost_usd"] = json!(
         summary["token_cost_usd"]
             .as_f64()
@@ -132,6 +171,10 @@ pub fn summarize(run: &Value) -> Value {
             "cache_read_pct":a["cache_read_pct"],"recall_pct":a["recall_pct"],"p95_tpot_ms":a["tpot_ms"]["p95"],
             "requests_per_second":a["requests_per_second"],"output_tokens_per_second":a["output_tokens_per_second"],"goodput":a["goodput"],
             "p50_prompt_tokens_per_second":a["prompt_tokens_per_second"]["p50"],
+            "p50_estimated_tpot_ms":a["estimated_tpot_ms"]["p50"],
+            "p95_content_latency_ms":a["content_latency_ms"]["p95"],
+            "p50_stream_tail_ms":a["stream_tail_ms"]["p50"],
+            "p50_content_output_tok_per_sec":a["content_output_tok_per_sec"]["p50"],
             "p50_input_tokens_per_ttft_second":a["input_tokens_per_ttft_second"]["p50"],
             "p50_ttfb_ms":a["ttfb_ms"]["p50"],"p95_ttfb_ms":a["ttfb_ms"]["p95"],
             "p50_ttft_ms":a["ttft_ms"]["p50"],"p50_byte_to_text_ms":a["byte_to_text_ms"]["p50"],
@@ -141,8 +184,9 @@ pub fn summarize(run: &Value) -> Value {
     json!({"id":run["id"],"state":run["state"],"detail":run["detail"],"elapsed":run["elapsed"],"model":p["model"],
         "insights":insights,"planned_attempts":run["preview"]["attempts"],"load":p["load"],"lengths":p["lengths"],"levels":p["levels"],
         "mode":p["mode"],"enable_thinking":p["enable_thinking"],"save_responses":p["save_responses"],
-        "target_output":p["target_output"],"max_output":p["max_output"],"attempts":rows.len(),"issues":issues,
-        "summary":summary,"group_count":groups.len(),"groups":group_stats})
+        "target_output":p["target_output"],"max_output":p["max_output"],"attempts":rows.len()-dropped,"issues":issues,
+        "capacity":run["experiment"]["capacity"],"trial_stats":run["experiment"]["groups"].as_array().map(|groups|groups.iter().take(64).map(|g|json!({"group":g["group"],"hold":g["hold"],"request_rate":g["request_rate"],"output_rate":g["output_rate"],"qualified":g["qualified"],"pareto":g["pareto"]})).collect::<Vec<_>>()),
+        "summary":summary,"group_count":groups.len(),"groups":group_stats,"sessions":run["experiment"]["sessions"]})
 }
 
 fn insights(run: &Value, s: &Value, groups: &[Value]) -> Value {
@@ -181,7 +225,9 @@ fn insights(run: &Value, s: &Value, groups: &[Value]) -> Value {
         {
             notes.push("Fewer than 100 successful replies in at least one group. Treat tail latency as exploratory.".into());
         }
-        if s["goodput"].is_null() {
+        if s["estimated_tpot_ms"].is_object() {
+            notes.push("First chunk size missing. Estimated TPOT assumes one token in that chunk and is excluded from goodput. For measured TPOT use per-chunk usage, logprobs or a matching local tokenizer.".into());
+        } else if s["goodput"].is_null() {
             notes.push("Goodput needs both first-token and per-token timing. Check streaming and first-chunk counts.".into());
         }
         // Only compare completed groups at a single input length. No automatic
@@ -210,9 +256,9 @@ fn insights(run: &Value, s: &Value, groups: &[Value]) -> Value {
                 })
             {
                 best = winner["concurrency"].as_u64();
-                notes.push(format!("Concurrency {} delivered the most replies per second within both latency targets. Repeat near this level to confirm.",winner["concurrency"]));
+                notes.push(format!("Concurrency {} delivered the most replies per second within the latency targets. Repeat near this level to confirm.",winner["concurrency"]));
             } else {
-                notes.push("No measured reply met both targets. Check the latency distributions before increasing load.".into());
+                notes.push("No measured reply met all targets. Check the latency distributions before increasing load.".into());
             }
         }
     }
@@ -252,6 +298,15 @@ pub fn compare(a: &Value, b: &Value) -> Value {
         .collect();
     let (left, right) = (summarize(a), summarize(b));
     let mut warnings = vec![];
+    if [a, b].iter().any(|r| r["plan"]["redacted"] == true) {
+        warnings.push("Private fields were omitted. Prompt equivalence cannot be verified.");
+    }
+    if [&left, &right]
+        .iter()
+        .any(|r| r["summary"]["dropped"].as_u64().unwrap_or(0) > 0)
+    {
+        warnings.push("Scheduled arrivals were dropped. Compare offered and dispatched counts before interpreting throughput.");
+    }
     if !changed.is_empty() {
         warnings.push("Settings differ. Check the changed fields before attributing a performance difference to the model.");
     }

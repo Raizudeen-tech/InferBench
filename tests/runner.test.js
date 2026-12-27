@@ -36,6 +36,16 @@ test("CLI to dashboard against a local streaming fixture", async t => {
     if (payload.model === "429") return res.writeHead(429).end("rejected");
     if (payload.model === "500") return res.writeHead(500).end("failed");
     res.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (payload.model === "late-usage" || payload.model === "split-token") {
+      const split = payload.model === "split-token";
+      const write = content => res.write("data: " + JSON.stringify({ choices: [{ delta: { content } }] }) + "\n\n");
+      write(split ? "tw" : "two");
+      await pause(40);
+      write(split ? "o words" : " words");
+      await pause(60);
+      return res.end('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n' +
+        'data: {"choices":[],"usage":{"completion_tokens":2}}\n\n');
+    }
     if (payload.model === "metadata-only") {
       res.write('data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n');
       res.write('data: {"choices":[{"delta":{"role":null,"content":null,"tool_calls":null}}]}\n\n'.repeat(12));
@@ -244,4 +254,24 @@ test("CLI to dashboard against a local streaming fixture", async t => {
   assert.equal(metadata.reasoning_tokens, null);
   assert.equal(metadata.estimated_reasoning_tokens, null);
   assert.equal(metadata.estimated_reasoning_tokens_per_second, null);
+  for (const [model, local] of [["late-usage", false], ["late-usage", true], ["split-token", true]]) {
+    const file = model + local;
+    await run(...args, "--smoke", "--model", model, ...(local ? ["--tokenizer", tokenizer] : []),
+      "--out", filename(file + ".json"), "--csv", filename(file + ".csv"));
+    const saved = JSON.parse(read(file + ".json")).steps[0];
+    const [reply] = saved.requests;
+    const measured = local && model === "late-usage";
+    const span = reply.last_ms - reply.first_ms;
+    assert.ok(span > 0 && reply.stream_tail_ms >= 40);
+    assert.equal(reply.termination, "finish_reason_eof");
+    assert.equal(reply.first_chunk_tokens, measured ? 1 : null);
+    assert.equal(reply.estimated_tpot_ms, measured ? null : span);
+    assert.equal(saved.summary.tpot_ms?.p50 ?? null, measured ? span : null);
+    assert.equal(saved.summary.estimated_tpot_ms?.p50 ?? null, measured ? null : span);
+    assert.equal(saved.summary.content_latency_ms.p50, reply.last_ms - reply.start_ms);
+    assert.equal(reply.stream_tail_ms, reply.end_ms - reply.last_ms);
+    assert.equal(reply.content_output_tok_per_sec, 2000 / reply.content_latency_ms);
+    assert.ok(reply.content_output_tok_per_sec > saved.summary.output_tok_per_sec);
+    assert.match(read(file + ".csv"), /stream_tail_ms,content_output_tok_per_sec,estimated_tpot_ms/);
+  }
 });

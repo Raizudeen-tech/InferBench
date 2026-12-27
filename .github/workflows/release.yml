@@ -40,7 +40,12 @@ jobs:
         run: |
           $exe = if ($IsWindows) { 'inferbench.exe' } else { 'inferbench' }
           $env:INFERBENCH_BIN = (Resolve-Path "target/release/$exe").Path
-          node --test tests/metrics.test.js tests/runner.test.js tests/studio.test.js tests/issues.test.js tests/agent.test.js
+          node --test tests/metrics.test.js tests/runner.test.js tests/studio.test.js tests/issues.test.js tests/agent.test.js tests/commands.test.js tests/experiments.test.js tests/protocols.test.js tests/sessions.test.js tests/suite.test.js tests/guides.test.js
+      - name: Test optional integrations offline
+        if: runner.os == 'Linux'
+        run: |
+          export INFERBENCH_BIN="$PWD/target/release/inferbench"
+          python3 -B -m unittest discover -s integrations -t . -v
       - name: Package and verify user installation
         shell: pwsh
         run: |

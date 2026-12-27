@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, type ReactNode } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import {
   ArrowRight,
   Check,
@@ -18,6 +18,7 @@ import {
   recipeMatches,
   thinkingLabel,
   draftIssue,
+  datasetSource,
   type DraftIssue,
   type LocalServer,
   descriptions,
@@ -32,110 +33,10 @@ import {
   type Prices,
 } from './data'
 
-export function Field({
-  label,
-  children,
-  wide = false,
-  hint,
-  issue,
-}: {
-  label: string
-  children: ReactNode
-  wide?: boolean
-  hint?: string
-  issue?: string
-}) {
-  return (
-    <label className={wide ? 'field wide' : 'field'}>
-      <span>{label}</span>
-      {children}
-      {issue && (
-        <small role="alert" className="field-error">
-          {issue}
-        </small>
-      )}
-      {hint && <small>{hint}</small>}
-    </label>
-  )
-}
-export function Select({
-  value,
-  options,
-  set,
-}: {
-  value: string
-  options: Opts
-  set: (s: string) => void
-}) {
-  return (
-    <select value={value} onChange={(e) => set(e.target.value)}>
-      {Object.entries(options).map(([k, v]) => (
-        <option key={k} value={k}>
-          {v}
-        </option>
-      ))}
-    </select>
-  )
-}
-function NumberBox({
-  value,
-  set,
-  optional = false,
-  placeholder,
-}: {
-  value: number | null
-  set: (n: any) => void
-  optional?: boolean
-  placeholder?: string
-}) {
-  const [text, write] = useState(String(value ?? ''))
-  useEffect(() => {
-    if (Number(text) !== value || (text === '' && value === 0)) write(String(value ?? ''))
-  }, [value])
-  return (
-    <input
-      type="number"
-      step="any"
-      value={text}
-      placeholder={placeholder ?? (optional ? 'Provider default' : '0')}
-      onChange={(e) => {
-        write(e.target.value)
-        set(e.target.value === '' && optional ? null : Number(e.target.value))
-      }}
-    />
-  )
-}
-const parseList = (text: string) =>
-  text
-    .trim()
-    .split(/[,\s]+/)
-    .filter(Boolean)
-    .map(Number)
-function NumberList({
-  values,
-  set,
-  list,
-}: {
-  values: number[]
-  set: (values: number[]) => void
-  list?: string
-}) {
-  const [draft, write] = useState(values.join(', '))
-  useEffect(() => {
-    if (parseList(draft).join(',') !== values.join(',')) write(values.join(', '))
-  }, [values])
-  return (
-    <input
-      list={list}
-      value={draft}
-      onChange={(e) => {
-        write(e.target.value)
-        set(parseList(e.target.value))
-      }}
-      onBlur={() => write(values.join(', '))}
-    />
-  )
-}
+import { Field, Select, NumberBox, NumberList } from './controls'
+import { ExperimentBuilder, TrafficBuilder, ServerControls, workloadSummary } from './builder'
+export { Field, Select } from './controls'
+
 const choices = (a: string[]) => Object.fromEntries(a.map((v) => [v, v]))
 export const cacheModes = ['identical', 'shared', 'mutate', 'expiry', 'pressure', 'parallel']
 export const contexts = ['sweep', 'progressive', 'generated', 'retention', 'static']
@@ -143,6 +44,11 @@ export function recipe(p: Plan, mode: string): Plan {
   const cache = cacheModes.includes(mode)
   return {
     ...p,
+    experiment: undefined,
+    dataset: undefined,
+    traffic: undefined,
+    hooks: undefined,
+    routes: undefined,
     name: modes[mode],
     mode,
     target_output: mode === 'retention' || mode === 'static' ? null : p.target_output,
@@ -165,7 +71,7 @@ type Props = {
   initial: number
   onStart: (id: number) => void
 }
-const tabs = ['Quick setup', 'Model', 'Load & limits', 'Pricing', 'Review']
+const tabs = ['Quick setup', 'Model', 'Load & limits', 'Pricing', 'Experiment', 'Review']
 export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }: Props) {
   const [tab, select] = useState(initial),
     [err, error] = useState(''),
@@ -195,7 +101,10 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
       !Object.values(boot.recipes).some((r) => r.name === p.name && recipeMatches(next, r))
     )
       next.name = 'Custom benchmark'
-    if (next.provider !== p.provider || next.base_url !== p.base_url) list([])
+    if (next.provider !== p.provider || next.base_url !== p.base_url) {
+      list([])
+      next.hooks = undefined
+    }
     set(next)
     error('')
     flag(null)
@@ -231,12 +140,12 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
     return false
   }
   const open = (i: number) => {
-    if (i === 4) {
+    if (i === 5) {
       if (!validate()) return
       tasks(async () => {
         const v = await api('preview', { ...p, key: undefined })
         show(v)
-        select(4)
+        select(5)
         form.current?.scrollIntoView({ block: 'start' })
       })
     } else {
@@ -310,6 +219,10 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
     </Field>
   )
   const serial = cacheModes.includes(p.mode) && p.mode !== 'parallel'
+  const retrieval = ['Embeddings', 'Rerank'].includes(p.provider)
+  const chat = ['OpenAI compatible', 'LM Studio', 'vLLM', 'MLflow'].includes(p.provider)
+  const thinking = chat || p.provider === 'Ollama'
+  const replay = datasetSource(p.dataset) !== 'generated'
   const hasKey = !!p.key
   const customReply = p.max_output != null || p.target_output != null
   const modelField = (
@@ -367,7 +280,13 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
             <button
               key={target.base_url}
               onClick={() => {
-                change({ ...target, key: '', reasoning: '', enable_thinking: null, model: ids.length === 1 ? ids[0] : '' })
+                change({
+                  ...target,
+                  key: '',
+                  reasoning: '',
+                  enable_thinking: null,
+                  model: ids.length === 1 ? ids[0] : '',
+                })
                 list(ids)
                 discovered(null)
               }}
@@ -381,10 +300,27 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
         <Field label="Protocol / gateway">
           <Select
             value={p.provider}
-            options={choices(['OpenAI compatible', 'Ollama', 'LM Studio', 'vLLM', 'MLflow'])}
+            options={choices([
+              'OpenAI compatible',
+              'Ollama',
+              'LM Studio',
+              'vLLM',
+              'MLflow',
+              'Completions',
+              'Responses',
+              'Anthropic',
+              'TGI',
+              'Embeddings',
+              'Rerank',
+            ])}
             set={(provider) =>
               change({
                 provider,
+                continuous_usage: false,
+                ...(['Embeddings', 'Rerank'].includes(provider)
+                  ? { stream: false, target_output: null, logprobs: false }
+                  : {}),
+                ...(p.provider === 'Rerank' ? { extra: '' } : {}),
                 key: '',
                 model: '',
                 reasoning: '',
@@ -402,6 +338,24 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
           />
         </Field>
         {text('base_url', 'API base URL')}
+        {['Completions', 'TGI'].includes(p.provider) && (
+          <div className="wide note">
+            This protocol combines message history into one text prompt.
+          </div>
+        )}
+        {p.provider === 'Anthropic' && (
+          <div className="wide note">
+            Anthropic requires a completion limit and a temperature of 0–1. Set Max output tokens
+            under Quick setup.
+          </div>
+        )}
+        {retrieval && (
+          <div className="wide note">
+            Use non-streaming, single-turn requests with no visible output target.{' '}
+            {p.provider === 'Rerank' &&
+              'The prompt supplies the query. Add a documents array under Model → Additional provider options.'}
+          </div>
+        )}
         {modelField}
         <div className="lookup">
           <button
@@ -428,7 +382,13 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
             </button>
           )}
         </div>
-        {tab === 1 && text('key', 'Bearer key · memory only', false, 'Optional')}
+        {tab === 1 &&
+          text(
+            'key',
+            p.provider === 'Anthropic' ? 'API key · memory only' : 'Bearer key · memory only',
+            false,
+            'Optional',
+          )}
       </div>
       {looking && (
         <div role="status" className="note">
@@ -461,6 +421,12 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
               {err}
             </div>
           )}
+          {issue &&
+            ['experiment', 'dataset', 'traffic', 'hooks', 'provider'].includes(issue.field) && (
+              <div tabIndex={-1} role="alert" className="warn form-error">
+                {issue.message}
+              </div>
+            )}
           {p.redacted && (
             <div className="warn">
               Private fields were omitted. Re-enter them or continue with the current text.{' '}
@@ -470,30 +436,47 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
           {(tab === 0 || tab === 1) && (
             <>
               {connection}
-              <div className="grid reply-controls">
-                <Field
-                  label="Thinking"
-                  hint={p.provider === 'Ollama' ? 'Controls the Ollama think parameter.' : 'On and Off require chat template support.'}
-                >
-                  <Select
-                    value={thinkingLabel(p)}
-                    options={choices(['Provider default', 'On', 'Off'])}
-                    set={(v) => change({
-                      enable_thinking: v === 'Provider default' ? null : v === 'On',
-                      reasoning: v === 'Provider default' ? p.reasoning : '',
-                    })}
-                  />
-                </Field>
-                <div>
-                  <label className="check">
-                    <input type="checkbox" checked={!!(p.save_text || p.save_responses)}
-                      disabled={p.save_text}
-                      onChange={(e) => change({ save_responses: e.target.checked })} />
-                    Save model responses
-                  </label>
-                  <small>{p.save_text ? 'Included with advanced text saving.' : 'Visible replies go into local history and HTML/JSON exports. They may contain private data.'}</small>
+              {!retrieval && (
+                <div className="grid reply-controls">
+                  {thinking && (
+                    <Field
+                      label="Thinking"
+                      hint={
+                        p.provider === 'Ollama'
+                          ? 'Controls the Ollama think parameter.'
+                          : 'On and Off require chat template support.'
+                      }
+                    >
+                      <Select
+                        value={thinkingLabel(p)}
+                        options={choices(['Provider default', 'On', 'Off'])}
+                        set={(v) =>
+                          change({
+                            enable_thinking: v === 'Provider default' ? null : v === 'On',
+                            reasoning: v === 'Provider default' ? p.reasoning : '',
+                          })
+                        }
+                      />
+                    </Field>
+                  )}
+                  <div>
+                    <label className="check">
+                      <input
+                        type="checkbox"
+                        checked={!!(p.save_text || p.save_responses)}
+                        disabled={p.save_text}
+                        onChange={(e) => change({ save_responses: e.target.checked })}
+                      />
+                      Save model responses
+                    </label>
+                    <small>
+                      {p.save_text
+                        ? 'Included with advanced text saving.'
+                        : 'Visible replies go into local history and HTML/JSON exports. They may contain private data.'}
+                    </small>
+                  </div>
                 </div>
-              </div>
+              )}
             </>
           )}
           {tab === 0 && (
@@ -527,7 +510,16 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
                 })}
               </div>
               <div className="grid setup-size">
+                {replay && (
+                  <div className="note wide">
+                    The dataset sets input sizes.{' '}
+                    <button className="link" onClick={() => open(4)}>
+                      Edit dataset
+                    </button>
+                  </div>
+                )}
                 {p.mode !== 'static' &&
+                  !replay &&
                   array(
                     'lengths',
                     p.mode === 'progressive' ? 'Stop at input tokens' : 'Target input tokens',
@@ -550,10 +542,16 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
                     value={p.mode}
                     options={modes}
                     set={(mode) => {
+                      if (
+                        replay &&
+                        !confirm('Switch scenarios and remove the dataset from this draft?')
+                      )
+                        return
                       const defaults = recipe(p, mode)
                       const cache = cacheModes.includes(mode)
                       change({
                         mode,
+                        dataset: undefined,
                         name:
                           autoName || Object.values(modes).includes(p.name)
                             ? defaults.name
@@ -588,33 +586,35 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
                 {p.mode === 'expiry' && number('delay', 'Delay between repeats (s)')}
                 {p.mode === 'pressure' && number('documents', 'Intervening documents')}
               </div>
-              <div className="target-note">
-                {customReply ? (
-                  <>
-                    {p.target_output != null && (
-                      <span>Target of {num(p.target_output)} visible tokens. </span>
-                    )}
-                    {p.max_output != null && (
-                      <span>Limit of {num(p.max_output)} tokens including reasoning. </span>
-                    )}
-                    <button
-                      className="link"
-                      onClick={() => change({ target_output: null, max_output: null })}
-                    >
-                      Use model defaults
-                    </button>
-                  </>
-                ) : (
-                  'The model chooses the reply length. Set an optional output limit in Advanced settings.'
-                )}
-              </div>
+              {!retrieval && (
+                <div className="target-note">
+                  {customReply ? (
+                    <>
+                      {p.target_output != null && (
+                        <span>Target of {num(p.target_output)} visible tokens. </span>
+                      )}
+                      {p.max_output != null && (
+                        <span>Limit of {num(p.max_output)} tokens including reasoning. </span>
+                      )}
+                      <button
+                        className="link"
+                        onClick={() => change({ target_output: null, max_output: null })}
+                      >
+                        Use model defaults
+                      </button>
+                    </>
+                  ) : (
+                    'The model chooses the reply length. Set an optional output limit in Advanced settings.'
+                  )}
+                </div>
+              )}
               <details className="advanced-box">
                 <summary>
                   Advanced settings{' '}
                   <small>Reply length, context window, tokenizer &amp; prompts</small>
                 </summary>
                 <div className="grid">
-                  {p.mode !== 'retention' && (
+                  {p.mode !== 'retention' && !retrieval && !replay && (
                     <Field
                       label="Target output tokens"
                       issue={problem('target_output')}
@@ -673,21 +673,25 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
                         }}
                       />
                     </label>
-                    <label className="button">
-                      <Upload /> Load text
-                      <input
-                        hidden
-                        type="file"
-                        accept=".txt,.md,.json,.csv"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0]
-                          if (f) tasks(async () => change({ prompt: await f.text() }))
-                        }}
-                      />
-                    </label>
+                    {!replay && (
+                      <label className="button">
+                        <Upload /> Load text
+                        <input
+                          hidden
+                          type="file"
+                          accept=".txt,.md,.json,.csv"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0]
+                            if (f) tasks(async () => change({ prompt: await f.text() }))
+                          }}
+                        />
+                      </label>
+                    )}
                   </div>
-                  {area('system', 'System message', 'Optional instructions for every request')}
-                  {p.mode !== 'retention' &&
+                  {!replay &&
+                    area('system', 'System message', 'Optional instructions for every request')}
+                  {!replay &&
+                    p.mode !== 'retention' &&
                     p.mode !== 'static' &&
                     area(
                       'prompt',
@@ -705,52 +709,80 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
           {tab === 1 && (
             <>
               <small>Manual IDs work even when model discovery is disabled.</small>
-              <div className="grid">{check('stream', 'Stream responses')}</div>
+              {!retrieval && <div className="grid">{check('stream', 'Stream responses')}</div>}
               <details className="advanced-box">
                 <summary>
-                  Advanced generation <small>Sampling, reasoning &amp; provider options</small>
+                  {retrieval ? 'Provider options' : 'Advanced generation'}
+                  <small>
+                    {retrieval
+                      ? 'Configure retrieval payloads'
+                      : 'Sampling, reasoning & provider options'}
+                  </small>
                 </summary>
-                <div className="grid">
-                  {p.provider !== 'Ollama' && (
-                    <>
-                      {check('usage', 'Request streamed usage')}
-                      {check('logprobs', 'Request token logprobs')}
-                      {pick(
-                        'output_field',
-                        'Output cap parameter',
-                        choices(['max_tokens', 'max_completion_tokens']),
+                {!retrieval && (
+                  <>
+                    <div className="grid">
+                      {(chat || p.provider === 'Completions') && (
+                        <>
+                          {check('usage', 'Request streamed usage')}
+                          {check('logprobs', 'Request token logprobs')}
+                          {chat &&
+                            pick(
+                              'output_field',
+                              'Output cap parameter',
+                              choices(['max_tokens', 'max_completion_tokens']),
+                            )}
+                        </>
                       )}
-                    </>
-                  )}
-                </div>
-                <h2>Generation</h2>
+                    </div>
+                    <h2>Generation</h2>
+                    <div className="grid">
+                      {number('temperature', 'Temperature')}
+                      {!['Responses', 'Anthropic'].includes(p.provider) &&
+                        number('seed', 'Seed', true)}
+                      {number('top_p', 'Top P', true)}
+                      {p.provider !== 'Responses' && number('top_k', 'Top K', true)}
+                      {(thinking || p.provider === 'Completions') &&
+                        number('presence', 'Presence penalty', true)}
+                      {(thinking || p.provider === 'Completions') &&
+                        number('frequency', 'Frequency penalty', true)}
+                      {(thinking || p.provider === 'Responses') &&
+                        (p.enable_thinking != null ? (
+                          <small>
+                            Choose Provider default for thinking to set reasoning effort separately.
+                          </small>
+                        ) : (
+                          pick('reasoning', 'Reasoning effort', {
+                            '': 'Provider default',
+                            ...choices(
+                              p.provider === 'Ollama'
+                                ? ['on', 'off', 'low', 'medium', 'high']
+                                : ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+                            ),
+                          })
+                        ))}
+                      {p.provider !== 'Responses' && (
+                        <Field label="Stop sequences · one per line">
+                          <textarea
+                            rows={2}
+                            value={p.stop.join('\n')}
+                            onChange={(e) =>
+                              change({ stop: e.target.value ? e.target.value.split('\n') : [] })
+                            }
+                          />
+                        </Field>
+                      )}
+                    </div>
+                  </>
+                )}
                 <div className="grid">
-                  {number('temperature', 'Temperature')}
-                  {number('seed', 'Seed', true)}
-                  {number('top_p', 'Top P', true)}
-                  {number('top_k', 'Top K', true)}
-                  {number('presence', 'Presence penalty', true)}
-                  {number('frequency', 'Frequency penalty', true)}
-                  {p.enable_thinking != null ? (
-                    <small>Choose Provider default for thinking to set reasoning effort separately.</small>
-                  ) : pick('reasoning', 'Reasoning effort', {
-                    '': 'Provider default',
-                    ...choices(
-                      p.provider === 'Ollama'
-                        ? ['on', 'off', 'low', 'medium', 'high']
-                        : ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
-                    ),
-                  })}
-                  <Field label="Stop sequences · one per line">
-                    <textarea
-                      rows={2}
-                      value={p.stop.join('\n')}
-                      onChange={(e) =>
-                        change({ stop: e.target.value ? e.target.value.split('\n') : [] })
-                      }
-                    />
-                  </Field>
-                  {area('extra', 'Additional provider options · JSON object', '{}')}
+                  {area(
+                    'extra',
+                    'Additional provider options · JSON object',
+                    p.provider === 'Rerank'
+                      ? '{"documents":["First passage","Second passage"]}'
+                      : '{}',
+                  )}
                 </div>
               </details>
             </>
@@ -766,6 +798,7 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
                     set={(v) =>
                       change({
                         load: v,
+                        ...(v !== 'rate' && p.traffic?.arrival ? { traffic: undefined } : {}),
                         ...(v === 'stress'
                           ? { levels: [1, 2, 4, 8, 16], requests: 32 }
                           : v === 'soak'
@@ -800,6 +833,7 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
                 {number('budget', 'Total token budget', false, '0 disables the dispatch limit')}
                 {number('spend', 'Spend limit (USD)', false, '0 disables the dispatch limit')}
               </div>
+              <TrafficBuilder p={p} change={change} />
               <h2>Performance targets</h2>
               <div className="grid">
                 {number('ttft', 'Time to first token (ms)')}
@@ -807,11 +841,12 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
                 {check('monitor', 'Sample local CPU, RAM and NVIDIA GPU')}
                 {text(
                   'prom_url',
-                  'Optional vLLM metrics URL',
+                  'Optional Prometheus or DCGM metrics URL',
                   false,
                   'http://127.0.0.1:8000/metrics',
                 )}
               </div>
+              <ServerControls p={p} change={change} />
             </>
           )}
           {tab === 3 && (
@@ -874,20 +909,38 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
               </div>
             </>
           )}
-          {tab === 4 && review && (
+          {tab === 4 && <ExperimentBuilder p={p} change={change} notify={notify} />}
+          {tab === 5 && review && (
             <>
               <h2>Review before sending</h2>
               <div className="note wrap">
                 <b>{p.model}</b> · POST {review.url}
               </div>
+              {p.hooks?.ready_seconds || p.hooks?.reset_cache || p.hooks?.profiler ? (
+                <div className="warn">
+                  This run will also send the selected server controls to{' '}
+                  {new URL(review.url).origin}. These calls are separate from inference attempts.
+                </div>
+              ) : null}
+              {review.max_steps_per_session && (
+                <p>
+                  {review.sessions_per_trial} sessions per trial · up to{' '}
+                  {review.max_steps_per_session} steps each · {review.simulated_tools} simulated
+                  tools
+                </p>
+              )}
+              {review.dataset_hash && (
+                <p className="wrap">Dataset SHA-256 · {review.dataset_hash}</p>
+              )}
               <div className="review">
                 {Object.entries({
                   'Measured requests · up to': num(review.measured),
                   'Warm-up': num(review.warmup),
                   'Preparation / pressure': num(review.prep),
                   'Attempts with retries': num(review.attempts),
-                  Thinking: thinkingLabel(p),
-                  'Save responses': p.save_text || p.save_responses ? 'Yes' : 'No',
+                  ...workloadSummary(p),
+                  ...(thinking ? { Thinking: thinkingLabel(p) } : {}),
+                  'Save responses': !retrieval && (p.save_text || p.save_responses) ? 'Yes' : 'No',
                   ...(review.target_output
                     ? { 'Visible output target / reply': num(review.target_output) }
                     : {}),
@@ -957,8 +1010,8 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
             >
               <Save /> Save preset
             </button>
-            {tab < 4 ? (
-              <button disabled={sending} className="primary" onClick={() => open(4)}>
+            {tab < 5 ? (
+              <button disabled={sending} className="primary" onClick={() => open(5)}>
                 Review run <ArrowRight />
               </button>
             ) : (
@@ -979,22 +1032,41 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
           <h2>{p.name}</h2>
           {Object.entries({
             Model: p.model || 'Choose model',
-            Input: p.mode === 'static' ? 'Custom text' : p.lengths.join(' / '),
+            Input: p.dataset?.workflow
+              ? 'Live agent sessions'
+              : p.dataset?.jsonl
+                ? 'Replay'
+                : p.dataset?.mix?.length
+                  ? 'Mixed sizes'
+                  : p.mode === 'static'
+                    ? 'Custom text'
+                    : p.lengths.join(' / '),
+            ...workloadSummary(p),
             ...(p.target_output ? { 'Output target': num(p.target_output) } : {}),
             'Output limit': p.max_output == null ? 'Model default' : num(p.max_output),
             Concurrency: p.levels.join(' / '),
             'Requests / group': num(p.requests),
-            'Max attempts': num(
-              p.levels.length *
-                (p.mode === 'static' ? 1 : p.lengths.length) *
-                (p.requests * (p.mode === 'progressive' ? p.turns : 1) +
-                  p.warmup +
-                  (p.mode === 'generated' ? p.parts : p.mode === 'pressure' ? p.documents : 0)) *
-                (p.retries + 1),
-            ),
+            'Max attempts': p.dataset?.workflow
+              ? 'Calculated on review'
+              : num(
+                  ((p.experiment?.trials ?? 1) *
+                    (p.experiment?.search === 'paired'
+                      ? 1
+                      : p.experiment?.search_budget || p.levels.length) +
+                    (p.experiment?.hold_trials ?? 0)) *
+                    (p.mode === 'static' ? 1 : p.lengths.length) *
+                    (p.requests * (p.mode === 'progressive' ? p.turns : 1) +
+                      p.warmup +
+                      (p.mode === 'generated'
+                        ? p.parts
+                        : p.mode === 'pressure'
+                          ? p.documents
+                          : 0)) *
+                    (p.retries + 1),
+                ),
             Stream: p.stream ? 'On' : 'Off',
-            Thinking: thinkingLabel(p),
-            'Save responses': p.save_text || p.save_responses ? 'Yes' : 'No',
+            ...(thinking ? { Thinking: thinkingLabel(p) } : {}),
+            'Save responses': !retrieval && (p.save_text || p.save_responses) ? 'Yes' : 'No',
             Pricing: c.enabled ? c.name : 'Off',
           }).map(([k, v]) => (
             <div key={k} className="pair">
@@ -1002,8 +1074,8 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
               <b>{v}</b>
             </div>
           ))}
-          {tab !== 4 && (
-            <button className="primary full" disabled={sending} onClick={() => open(4)}>
+          {tab !== 5 && (
+            <button className="primary full" disabled={sending} onClick={() => open(5)}>
               Review run <ChevronRight />
             </button>
           )}
@@ -1020,7 +1092,7 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
             <div key={b.name} className="preset">
               <button
                 onClick={() => {
-                  set(b)
+                  set({ ...b, hooks: undefined })
                   list([])
                   flag(null)
                   select(0)

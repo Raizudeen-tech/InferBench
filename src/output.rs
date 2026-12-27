@@ -19,10 +19,15 @@ pub fn prepare(path: &Path) -> Result<()> {
 }
 
 pub fn save(path: &Path, data: &[u8]) -> Result<()> {
+    save_quiet(path, data)?;
+    println!("Saved {}", path.display());
+    Ok(())
+}
+
+pub fn save_quiet(path: &Path, data: &[u8]) -> Result<()> {
     let mut file =
         File::create_new(path).with_context(|| format!("creating {}", path.display()))?;
     file.write_all(data)?;
-    println!("Saved {}", path.display());
     Ok(())
 }
 
@@ -38,14 +43,14 @@ pub fn dashboard(data: &str) -> Result<String> {
                         .is_some_and(|rows| !rows.is_empty())
                 })
         }),
-        Some(2) => {
+        Some(2 | 3) => {
             report["rows"].is_array()
                 && report["samples"].is_array()
                 && report["plan"]["prices"].is_object()
         }
         _ => false,
     };
-    ensure!(valid, "expected an InferBench v1 or v2 report");
+    ensure!(valid, "expected an InferBench v1, v2 or v3 report");
     Ok(studio_dashboard(data))
 }
 
@@ -64,7 +69,7 @@ pub fn csv(path: &Path, report: &Report<'_>) -> Result<()> {
     let mut file = BufWriter::new(File::create_new(path)?);
     writeln!(
         file,
-        "concurrency,request,status,http_status,error,start_ms,first_ms,last_ms,end_ms,ttft_ms,tpot_ms,decode_tok_s,latency_ms,input_tokens,output_tokens,first_chunk_tokens,content_events,longest_gap_ms,finish_reason,prompt_tokens_per_second,input_tokens_per_ttft_second,ttfb_ms,byte_to_text_ms,events_before_text,reasoning_tokens,estimated_reasoning_tokens,reasoning_ms,reasoning_window_ms,reasoning_tokens_per_second,estimated_reasoning_tokens_per_second"
+        "concurrency,request,status,http_status,error,start_ms,first_ms,last_ms,end_ms,ttft_ms,tpot_ms,decode_tok_s,latency_ms,input_tokens,output_tokens,first_chunk_tokens,content_events,longest_gap_ms,finish_reason,prompt_tokens_per_second,input_tokens_per_ttft_second,ttfb_ms,byte_to_text_ms,events_before_text,reasoning_tokens,estimated_reasoning_tokens,reasoning_ms,reasoning_window_ms,reasoning_tokens_per_second,estimated_reasoning_tokens_per_second,content_latency_ms,stream_tail_ms,content_output_tok_per_sec,estimated_tpot_ms"
     )?;
     fn value(x: Option<impl ToString>) -> String {
         x.map(|v| v.to_string()).unwrap_or_default()
@@ -73,7 +78,7 @@ pub fn csv(path: &Path, report: &Report<'_>) -> Result<()> {
         for (i, r) in step.requests.iter().enumerate() {
             writeln!(
                 file,
-                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 step.concurrency,
                 i + 1,
                 r.status,
@@ -103,7 +108,11 @@ pub fn csv(path: &Path, report: &Report<'_>) -> Result<()> {
                 value(r.reasoning_ms),
                 value(r.reasoning_window_ms),
                 value(r.reasoning_tokens_per_second),
-                value(r.estimated_reasoning_tokens_per_second)
+                value(r.estimated_reasoning_tokens_per_second),
+                value(r.diagnostics.delivery.content_latency_ms),
+                value(r.diagnostics.delivery.stream_tail_ms),
+                value(r.diagnostics.delivery.content_output_tok_per_sec),
+                value(r.diagnostics.delivery.estimated_tpot_ms)
             )?;
         }
     }

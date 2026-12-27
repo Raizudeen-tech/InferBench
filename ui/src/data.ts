@@ -12,7 +12,62 @@ export type Prices = {
   currency: string
   inr: number
 }
+export type Experiment = {
+  trials: number
+  cooldown_seconds: number
+  workload_seed: number | null
+  vary_seed: boolean
+  confidence_pct: number
+  min_trials: number
+  min_pass_pct: number
+  max_error_pct: number
+  latency_ms: number | null
+  search: string
+  search_budget: number
+  hold_trials: number
+  slice_seconds: number
+}
+export type Dataset = {
+  jsonl: string
+  workflow: string
+  shuffle: boolean
+  wrap: boolean
+  hash: string
+  mix: { input: number; output: number; weight: number }[]
+}
+// An empty editor draft has no mix property. Rust defaults include an empty
+// mix array, and exported replay records have a digest without the input text.
+export function datasetSource(d?: Partial<Dataset>) {
+  if (d?.workflow || (d?.workflow === '' && d.mix === undefined && d.jsonl === undefined))
+    return 'workflow'
+  if (d?.mix?.length) return 'mix'
+  if (d?.jsonl || d?.hash || (d?.jsonl === '' && d.mix === undefined)) return 'jsonl'
+  return 'generated'
+}
+export type Traffic = {
+  arrival: string
+  gamma_shape: number
+  queue_limit: number
+  schedule_ms: number[]
+  warmup_rps: number
+  warmup_concurrency: number
+  ramp_seconds: number
+  concurrency_ramp_seconds: number
+  cancel_fraction: number
+  cancel_after_ms: number
+  failure_limit: number
+  prefill_limit: number
+  settle_ms: number
+  warmup_duration_ms: number
+  drain_ms: number
+  phases: { requests: number; rps: number; pause_seconds?: number; ramp_seconds?: number }[]
+}
 export type Plan = {
+  routes?: { base_url: string; model: string }[]
+  hooks?: { ready_seconds?: number; reset_cache?: boolean; profiler?: boolean }
+  experiment?: Partial<Experiment>
+  dataset?: Partial<Dataset>
+  traffic?: Partial<Traffic>
   name: string
   provider: string
   base_url: string
@@ -40,6 +95,9 @@ export type Plan = {
   stream: boolean
   usage: boolean
   logprobs: boolean
+  continuous_usage?: boolean
+  no_reuse?: boolean
+  session_header?: boolean
   seed: number | null
   temperature: number
   top_p: number | null
@@ -71,6 +129,9 @@ export type Plan = {
 }
 export type Row = Record<string, any>
 export type Run = {
+  schema_version?: number
+  experiment?: { groups: Row[]; capacity: Row[]; slices: Row[]; sessions?: Row | null }
+  energy?: Row
   legacy?: { raw: string; config: Row }
   id: number
   state: string
@@ -166,6 +227,14 @@ export const active = (r?: Run | null) =>
 export function applyRecipe(p: Plan, recipe: Recipe): Plan {
   return {
     ...p,
+    experiment: undefined,
+    dataset: undefined,
+    traffic: undefined,
+    continuous_usage: false,
+    no_reuse: false,
+    session_header: false,
+    hooks: undefined,
+    routes: undefined,
     name: recipe.name,
     load: 'concurrency',
     warmup: 0,
@@ -251,6 +320,163 @@ export function draftIssue(p: Plan): DraftIssue | null {
     return issue('max_output', 'Use a positive whole token limit below the context window.')
   if (p.target_output != null && !integer(p.target_output, 1, p.max_output ?? p.window))
     return issue('target_output', 'Use a positive whole number within the output limit.')
+  if (p.provider === 'Anthropic') {
+    if (p.max_output == null) return issue('max_output', 'Set a completion limit for Anthropic.')
+    if (p.temperature > 1)
+      return issue('temperature', 'Anthropic accepts temperatures from 0 to 1.', 1)
+  }
+  if (['Embeddings', 'Rerank'].includes(p.provider)) {
+    if (
+      p.stream ||
+      p.target_output != null ||
+      ['generated', 'progressive', 'retention'].includes(p.mode)
+    )
+      return issue(
+        'provider',
+        'Choose single-turn inputs, clear the output target and turn off streaming for retrieval.',
+        0,
+      )
+    if (p.provider === 'Rerank') {
+      try {
+        const docs = JSON.parse(p.extra).documents
+        if (
+          !Array.isArray(docs) ||
+          !docs.length ||
+          docs.some((d) => typeof d !== 'string' || !d.trim())
+        )
+          throw Error()
+      } catch {
+        return issue(
+          'extra',
+          'Reranking needs a documents array, e.g. {"documents":["First passage","Second passage"]}.',
+          1,
+        )
+      }
+    }
+  }
+  const x = p.experiment
+  if (p.continuous_usage && (!p.usage || !p.stream || p.provider !== 'OpenAI compatible'))
+    return issue(
+      'experiment',
+      'Continuous usage needs streamed OpenAI compatible chat with usage enabled.',
+      4,
+    )
+  if (
+    x?.hold_trials &&
+    (!integer(x.hold_trials, 1, 100) || !['adaptive', 'bayesian'].includes(x.search ?? ''))
+  )
+    return issue(
+      'experiment',
+      'Use up to 100 confirmation trials with adaptive or Bayesian search.',
+      4,
+    )
+  const trials = x?.trials ?? 1
+  if (!integer(trials, 1, 100))
+    return issue('experiment', 'Choose 1–100 whole trials per group.', 4)
+  if (x?.workload_seed != null && !integer(x.workload_seed, 0, Number.MAX_SAFE_INTEGER))
+    return issue('experiment', 'The workload seed must be a nonnegative safe integer.', 4)
+  if (x?.confidence_pct && !integer(x.min_trials ?? 3, 3, trials))
+    return issue(
+      'experiment',
+      'Early stopping needs at least three trials. Raise Trials per group or set the margin to zero.',
+      4,
+    )
+  if (x?.search === 'paired' && p.levels.length !== (p.mode === 'static' ? 1 : p.lengths.length))
+    return issue(
+      'experiment',
+      'Paired sweeps need the same number of input lengths and concurrency levels.',
+      4,
+    )
+  if (x?.search === 'adaptive' || x?.search === 'bayesian') {
+    if (
+      !p.stream ||
+      !['unique', 'sweep', 'static'].includes(p.mode) ||
+      !['stress', 'concurrency'].includes(p.load)
+    )
+      return issue(
+        'experiment',
+        'Search requires streaming, fixed concurrency or stress, and unique, sweep or custom inputs.',
+        4,
+      )
+    if (
+      p.levels.length < 2 ||
+      p.levels.some((n, i) => i > 0 && p.levels[i - 1] >= n) ||
+      p.requests < Math.max(...p.levels)
+    )
+      return issue(
+        'levels',
+        'Enter two or more increasing concurrency levels. Set requests per group at least as high as the last level.',
+        2,
+      )
+  }
+  const d = p.dataset
+  if (d && datasetSource(d) !== 'generated') {
+    if (
+      p.lengths.length !== 1 ||
+      p.mode !== 'unique' ||
+      p.system ||
+      p.prompt ||
+      p.target_output != null
+    )
+      return issue(
+        'dataset',
+        'Choose Unique with one length and clear custom instructions, system text and the visible target.',
+        4,
+      )
+    if (
+      d.mix?.some(
+        (pair) =>
+          !integer(pair.input, 1, 2000000) ||
+          !integer(pair.output, 1, p.max_output ?? p.window) ||
+          pair.weight <= 0,
+      )
+    )
+      return issue(
+        'dataset',
+        'Use positive whole token sizes, output caps within the run limit and positive weights.',
+        4,
+      )
+    if (
+      datasetSource(d) === 'workflow' &&
+      (p.provider !== 'OpenAI compatible' ||
+        p.max_output == null ||
+        !['concurrency', 'stress'].includes(p.load))
+    )
+      return issue(
+        'dataset',
+        'Agent sessions need OpenAI compatible chat, a maximum output and fixed concurrency.',
+        4,
+      )
+    if (!d.mix?.length && !d.jsonl?.trim() && !d.workflow?.trim())
+      return issue('dataset', 'Import the missing records or choose another input source.', 4)
+    if (
+      d.jsonl &&
+      !d.wrap &&
+      d.jsonl.split(/\r?\n/).filter((line) => line.trim()).length < Math.max(p.requests, p.warmup)
+    )
+      return issue(
+        'dataset',
+        'Add enough records for each phase, reduce request counts, or enable cycling.',
+        4,
+      )
+  }
+  const traffic = p.traffic
+  if (
+    traffic?.arrival === 'schedule' &&
+    (traffic.schedule_ms?.length !== p.requests ||
+      traffic.schedule_ms.some(
+        (n, i, arr) => !(n >= 0 && n <= 86400000) || (i > 0 && arr[i - 1] > n),
+      ))
+  )
+    return issue(
+      'traffic',
+      'Enter one ordered offset per request in milliseconds, from 0 to 86,400,000.',
+      2,
+    )
+  if (traffic?.phases?.length && traffic.phases.reduce((n, v) => n + v.requests, 0) !== p.requests)
+    return issue('traffic', 'The phase request counts must add up to the requests per group.', 2)
+  if (!integer(p.hooks?.ready_seconds ?? 0, 0, 300))
+    return issue('hooks', 'Use a readiness limit of 0–300 whole seconds.', 2)
   if (p.mode === 'generated') {
     if (!integer(p.parts, 1, 128)) return issue('parts', 'Enter 1–128 source notes.')
     if (!integer(p.part_output, 1, Math.min(p.window - 128, Math.floor(2000000 / p.parts))))
@@ -272,6 +498,8 @@ export function draftIssue(p: Plan): DraftIssue | null {
   if (
     p.mode !== 'progressive' &&
     p.mode !== 'static' &&
+    !d?.mix?.length &&
+    !d?.jsonl &&
     p.lengths.some((n) => n + 7 + (p.max_output ?? p.target_output ?? 1) > p.window)
   )
     return issue(
@@ -363,6 +591,10 @@ export function comparisonWarnings(a: Run, b: Run): string[] {
     warnings.push('Review failed requests before comparing timings.')
   if ([a, b].some((r) => groups(r.rows, r.plan).some((g) => g.ok.length < 100)))
     warnings.push('Small samples make tail latency estimates uncertain.')
+  if ([a, b].some((r) => r.rows.some((row) => row.phase === 'drop')))
+    warnings.push(
+      'Scheduled arrivals were dropped. Compare offered and dispatched counts before interpreting throughput.',
+    )
   return warnings
 }
 
@@ -374,14 +606,23 @@ export function explainResults(
   const ok = s.ok.length,
     total = s.r.length
   const notes: string[] = []
+  if (r.rows.some((row) => row.phase === 'drop'))
+    notes.push(
+      'Some scheduled arrivals were dropped. Success rate covers dispatched measurements. Open Experiment for offered traffic and dropped counts.',
+    )
   if (!total || ok !== total || !['completed', 'imported'].includes(r.state))
     notes.push(
       'Check the run status and request issues before retrying or drawing conclusions about capacity.',
     )
+  else if (['Embeddings', 'Rerank'].includes(r.plan.provider))
+    notes.push(
+      'Use request throughput and end-to-end latency for retrieval. Output generation and first-token metrics do not apply.',
+    )
   else if (total === 1 && r.plan.mode === 'retention' && s.accuracy != null)
     notes.push(
-      (s.accuracy === 100 ? 'The reply contained the passcode.' : 'The reply missed the passcode.') +
-        ' One probe checks only this input length and depth.',
+      (s.accuracy === 100
+        ? 'The reply contained the passcode.'
+        : 'The reply missed the passcode.') + ' One probe checks only this input length and depth.',
     )
   else if (total === 1)
     notes.push(
@@ -409,12 +650,13 @@ export function explainResults(
       const best = bestGroup(all)
       notes.push(
         best
-          ? `Concurrency ${best.level} delivered the most replies per second within both latency targets. Repeat near this level to confirm.`
-          : 'No measured reply met both targets. Review latency before increasing load.',
+          ? `Concurrency ${best.level} delivered the most replies per second within the latency targets. Repeat near this level to confirm.`
+          : 'No measured reply met all targets. Review latency before increasing load.',
       )
     }
   }
-  if (ok && s.rate == null) notes.push('Output speed needs usage counts or a matching tokenizer.')
+  if (ok && s.rate == null && !['Embeddings', 'Rerank'].includes(r.plan.provider))
+    notes.push('Output speed needs usage counts or a matching tokenizer.')
   if (r.plan.mode === 'identical')
     notes.push(
       s.hit == null
@@ -495,8 +737,12 @@ export function promptMetrics(r: Row) {
 }
 export function latencyResult(row: Row, plan: Plan) {
   if (row.status !== 'ok') return 'failed'
-  if (row.ttft == null || row.tpot == null) return 'unknown'
-  return row.ttft <= plan.ttft && row.tpot <= plan.tpot ? 'pass' : 'miss'
+  const limit = plan.experiment?.latency_ms
+  if (row.ttft == null || row.tpot == null || (limit != null && row.latency == null))
+    return 'unknown'
+  return row.ttft <= plan.ttft && row.tpot <= plan.tpot && (limit == null || row.latency <= limit)
+    ? 'pass'
+    : 'miss'
 }
 
 function windowMs(rows: Row[]) {
@@ -513,9 +759,36 @@ export const thinkingLabel = (p: Plan) =>
   p.enable_thinking == null ? 'Provider default' : p.enable_thinking ? 'On' : 'Off'
 
 export const byteToText = (r: Row) =>
-  Number.isFinite(r.ttfb) && Number.isFinite(r.ttft) && r.ttft >= r.ttfb
-    ? r.ttft - r.ttfb
-    : null
+  Number.isFinite(r.ttfb) && Number.isFinite(r.ttft) && r.ttft >= r.ttfb ? r.ttft - r.ttfb : null
+
+// Derive from the original clocks for older reports as well as live streams.
+export function deliveryMetrics(r: Row) {
+  const { start_ms: start, first_ms: first, last_ms: last, end_ms: end, output_tokens: n } = r
+  const timed =
+    r.status === 'ok' &&
+    [start, first, last, end].every(Number.isFinite) &&
+    start >= 0 &&
+    start <= first &&
+    first <= last &&
+    last <= end
+  const counted =
+    timed &&
+    Number.isInteger(n) &&
+    n > 0 &&
+    n <= 0xffffffff &&
+    !r.stream_metadata?.tools &&
+    r.finish_reason !== 'tool_calls'
+  const rate = counted && last > start ? (1000 * n) / (last - start) : null
+  return {
+    content_latency_ms: timed ? last - start : null,
+    stream_tail_ms: timed ? end - last : null,
+    content_output_tok_per_sec: Number.isFinite(rate) ? rate : null,
+    estimated_tpot_ms:
+      counted && n > 1 && last > first && r.first_chunk_tokens == null && r.tpot == null
+        ? (last - first) / (n - 1)
+        : null,
+  }
+}
 
 export function stats(rows: Row[], p: Plan) {
   const r = rows.filter((a) => a.phase === 'measure'),
@@ -532,9 +805,11 @@ export function stats(rows: Row[], p: Plan) {
     const result = latencyResult(row, p)
     return result === 'unknown' ? null : Number(result === 'pass')
   })
-  const recall = ok.filter((r) => r.accuracy != null)
+  const recall = ok.filter((r) => r.accuracy != null && !r.grade)
+  const graded = r.filter((r) => r.grade)
   const actual = dist(ok, 'output_tokens')
   const promptRates = ok.map(promptMetrics)
+  const delivery = ok.map(deliveryMetrics)
   const reached =
     p.target_output && actual.count
       ? ok.filter((r) => Number.isFinite(r.output_tokens) && r.output_tokens >= p.target_output!)
@@ -550,20 +825,33 @@ export function stats(rows: Row[], p: Plan) {
     ok,
     seconds,
     ttfb: dist(ok, 'ttfb'),
-    byteToText: dist(ok.map((r) => ({ gap: byteToText(r) })), 'gap'),
+    byteToText: dist(
+      ok.map((r) => ({ gap: byteToText(r) })),
+      'gap',
+    ),
     ttft,
     tpot,
+    estimatedTpot: dist(delivery, 'estimated_tpot_ms'),
+    contentLatency: dist(delivery, 'content_latency_ms'),
+    streamTail: dist(delivery, 'stream_tail_ms'),
+    contentRate: dist(delivery, 'content_output_tok_per_sec'),
     latency,
     out,
     input,
     cached,
     completion: known(r, (r) => r.completion_tokens),
-    cost: known(rows, (r) => r.cost?.total),
+    cost: known(
+      rows.filter((row) => row.phase !== 'drop'),
+      (r) => r.cost?.total,
+    ),
     rate: seconds && out != null ? out / seconds : null,
     rps: seconds ? ok.length / seconds : null,
     good: seconds && !ok.length ? 0 : seconds && pass != null ? pass / seconds : null,
     hit: input && cached != null ? (cached / input) * 100 : null,
     accuracy: recall.length ? (100 * sum(recall, (r) => +r.accuracy)) / recall.length : null,
+    gradedAccuracy: graded.length
+      ? (100 * graded.filter((r) => r.grade === 'correct').length) / graded.length
+      : null,
   }
 }
 export function groups(rows: Row[], p: Plan) {
@@ -596,15 +884,22 @@ export function download(name: string, text: string, type: string) {
   setTimeout(() => URL.revokeObjectURL(a.href), 5000)
 }
 export function reportJson(r: Run) {
-  return r.legacy?.raw ?? JSON.stringify({ ...r, schema_version: 2 })
+  return r.legacy?.raw ?? JSON.stringify({ ...r, schema_version: r.schema_version ?? 2 })
 }
 export async function save(r: Run, format: string) {
   const name = 'inferbench-' + r.id + '.' + format
   const data = reportJson(r)
   if (format === 'json') return download(name, data, 'application/json')
+  if (format === 'jsonl')
+    return download(
+      name,
+      r.rows.map(({ response, ...row }) => JSON.stringify(row)).join('\n') + '\n',
+      'application/x-ndjson',
+    )
   if (format === 'csv') {
     const flat = r.rows.map(({ cost, clockOffset, response, stream_metadata, ...a }) => ({
       ...a,
+      ...deliveryMetrics({ ...a, stream_metadata }),
       byte_to_text_ms: byteToText(a),
       empty_deltas_before_text: stream_metadata?.empty_deltas_before_text,
       ...Object.fromEntries(Object.entries(cost || {}).map(([k, v]) => ['cost_' + k, v])),
@@ -612,7 +907,7 @@ export async function save(r: Run, format: string) {
     const fields = [...new Set(flat.flatMap(Object.keys))]
     const cell = (v: unknown) =>
       '"' +
-      String(v ?? '')
+      (v != null && typeof v === 'object' ? JSON.stringify(v) : String(v ?? ''))
         .replace(/^[\s]*[=+\-@]/, "'$&")
         .replaceAll('"', '""') +
       '"'
@@ -790,7 +1085,7 @@ export function validateV1(v: Row) {
 
 export function imported(v: Row, defaults: Plan, raw?: string): Run {
   if (
-    v?.schema_version === 2 &&
+    (v?.schema_version === 2 || v?.schema_version === 3) &&
     Array.isArray(v.rows) &&
     v.plan?.prices &&
     Array.isArray(v.samples)
@@ -833,7 +1128,8 @@ export function imported(v: Row, defaults: Plan, raw?: string): Run {
       latency: r.end_ms - r.start_ms,
       clockOffset: offset,
       ttfb: r.first_byte_ms != null ? r.first_byte_ms - r.start_ms : null,
-      byte_to_text_ms: r.first_byte_ms != null && r.first_ms != null ? r.first_ms - r.first_byte_ms : null,
+      byte_to_text_ms:
+        r.first_byte_ms != null && r.first_ms != null ? r.first_ms - r.first_byte_ms : null,
       ttft: r.first_ms != null ? r.first_ms - r.start_ms : null,
       tpot:
         r.first_chunk_tokens != null &&

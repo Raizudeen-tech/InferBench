@@ -33,14 +33,57 @@ impl Counter {
             .and_then(|t| t.encode(s, false).ok())
             .map(|e| e.len())
     }
+    /// Only count a prefix that ends on a token boundary in the full answer.
+    /// Encoding a prefix on its own can split a later merged token.
+    pub fn visible_counts(
+        &self,
+        text: &str,
+        prefix: Option<usize>,
+    ) -> (Option<usize>, Option<u32>) {
+        let Some(t) = self.0.as_ref() else {
+            return (None, None);
+        };
+        let Ok(full) = t.encode(text, false) else {
+            return (None, None);
+        };
+        let first = prefix.and_then(|len| {
+            let part = t.encode(text.get(..len)?, false).ok()?;
+            if part.is_empty()
+                || part.len() >= full.len()
+                || !full.get_ids().starts_with(part.get_ids())
+                || !full.get_offsets().starts_with(part.get_offsets())
+            {
+                return None;
+            }
+            u32::try_from(part.len()).ok()
+        });
+        (Some(full.len()), first)
+    }
     pub fn count(&self, s: &str) -> usize {
         self.exact(s)
             .unwrap_or_else(|| s.chars().count().div_ceil(4))
     }
     pub fn messages(&self, msg: &[Value]) -> usize {
         msg.iter()
-            .filter_map(|m| m["content"].as_str())
-            .map(|s| self.count(s))
+            .map(|m| {
+                let content = &m["content"];
+                let tools = m
+                    .get("tool_calls")
+                    .map_or(0, |v| self.count(&v.to_string()));
+                tools
+                    + content.as_str().map_or_else(
+                        || {
+                            content
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|part| part["text"].as_str())
+                                .map(|t| self.count(t))
+                                .sum()
+                        },
+                        |s| self.count(s),
+                    )
+            })
             .sum()
     }
     pub fn clip(&self, s: &str, n: usize) -> String {
@@ -76,6 +119,7 @@ pub struct Work<'a> {
     pub p: &'a Plan,
     pub counter: &'a Counter,
     pub group: usize,
+    pub trial: usize,
     pub target: usize,
     pub salt: u64,
 }
@@ -109,7 +153,15 @@ impl Work<'_> {
     }
 
     pub fn prompt(&self, i: usize, phase: &str, document: &str) -> Prompt {
+        if let Some(record) = self.replay(i) {
+            return record;
+        }
         let p = self.p;
+        let sequence = if p.experiment.workload_seed.is_some() {
+            1
+        } else {
+            self.group
+        };
         if phase == "measure" && p.mode == "progressive" {
             let q = if p.prompt.is_empty() {
                 "Propose a new engineering idea and explain one concrete example."
@@ -132,7 +184,8 @@ impl Work<'_> {
         };
         let nonce = self
             .salt
-            .wrapping_add((self.group * 1000000) as u64)
+            .wrapping_add((sequence * 1000000) as u64)
+            .wrapping_add(self.trial_offset())
             .wrapping_add(match phase {
                 "warmup" => 100000,
                 "pressure" => 200000,
@@ -191,14 +244,16 @@ impl Work<'_> {
             }
         }
         if experiment != "static" {
-            let seed = p.seed.unwrap_or_default() as u64 + self.group as u64;
+            let seed = p.seed.unwrap_or_default() as u64 + sequence as u64;
             let separate = matches!(experiment, "unique" | "sweep" | "retention");
             let head = if experiment == "generated" {
                 String::new()
             } else {
                 format!("Record {}\n", if separate { key } else { nonce })
             };
-            let target = self.target.saturating_sub(self.counter.count(&p.system));
+            let target = self
+                .input_size(i, phase)
+                .saturating_sub(self.counter.count(&p.system));
             let fixed = self.counter.count(&format!("{head}{insert}{tail}"));
             let space = target.saturating_sub(fixed);
             if !text.is_empty() {

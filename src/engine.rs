@@ -138,27 +138,47 @@ async fn model_list(p: &Plan, timeout: Duration) -> Result<Value> {
     Ok(json!(ids))
 }
 pub fn prepare(dir: &Path, p: &mut Plan) -> Result<(Value, Counter)> {
+    prepare_with_counter(dir, p, None)
+}
+pub fn prepare_with_counter(
+    dir: &Path,
+    p: &mut Plan,
+    supplied: Option<Counter>,
+) -> Result<(Value, Counter)> {
     if p.mode == "static" {
         p.lengths = vec![1]
     }
+    let c = match supplied {
+        Some(c) => c,
+        None => Counter::load(dir, &p.tokenizer)?,
+    };
+    p.model = p.model.trim().to_string();
+    p.document_tokens = crate::providers::document_tokens(p, &c);
+    crate::dataset::prepare(p, &c)?;
     let mut v = p.validate()?;
-    let c = Counter::load(dir, &p.tokenizer)?;
     let w = crate::workload::Work {
         p,
         counter: &c,
         group: 1,
+        trial: 1,
         target: p.lengths[0],
-        salt: now(),
+        salt: p.experiment.workload_seed.unwrap_or_else(now),
     };
     let sample = w.prompt(0, "measure", "");
-    let local = c.messages(&sample.messages);
+    let local = c.messages(&sample.messages)
+        + p.dataset
+            .flow
+            .as_ref()
+            .and_then(|flow| flow.steps[0].tool.as_ref())
+            .map_or(0, |t| t.schema_tokens(&c));
     if p.mode == "static" {
         p.lengths = vec![local.max(1)];
         v = p.validate()?;
     }
-    let overhead = 4 * sample.messages.len() + 3;
+    let overhead = 4 * sample.messages.len() + 3 + p.document_tokens;
     if local + overhead + p.output_space() > p.window
         || (p.mode != "progressive"
+            && p.dataset.flow.is_none()
             && p.lengths
                 .iter()
                 .any(|n| n + overhead + p.output_space() > p.window))
@@ -168,6 +188,15 @@ pub fn prepare(dir: &Path, p: &mut Plan) -> Result<(Value, Counter)> {
         ));
     }
     v["content_tokens"] = json!(local);
+    v["document_tokens"] = json!(p.document_tokens);
+    v["hooks"] = json!(p.hooks);
+    v["dataset_hash"] = json!(p.dataset.hash);
+    if let Some(flow) = &p.dataset.flow {
+        v["sessions_per_trial"] = json!(p.requests);
+        v["max_steps_per_session"] = json!(flow.depth);
+        v["simulated_tools"] = json!(flow.steps.iter().filter(|s| s.tool.is_some()).count());
+    }
+    v["trials"] = json!(p.experiment.trials);
     v["first_reservation"] = json!(p.max_output.map(|cap| local + overhead + cap));
     Ok((v, c))
 }
@@ -202,6 +231,8 @@ pub async fn execute(s: Arc<Studio>, job: Arc<Job>) -> Value {
         handle.abort()
     }
     let mut data = job.snapshot(0, 0, true);
+    crate::experiment::annotate(&mut data, &job.p);
+    data["energy"] = sensors::energy(&data);
     let rows = data["rows"].as_array().unwrap();
     let meta = json!({"id":id,"name":job.p.name,"model":job.p.model,"mode":job.p.mode,"state":data["state"],
             "elapsed":data["elapsed"],"ok":rows.iter().filter(|r|r["phase"]=="measure" && r["status"]=="ok").count(),"total":rows.iter().filter(|r|r["phase"]=="measure").count()});

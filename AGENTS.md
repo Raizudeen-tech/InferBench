@@ -14,6 +14,7 @@ Choose the workflow that matches the user's request. Starting Studio, checking t
 Follow [the InferBench skill](skills/inferbench/SKILL.md). Prefer the local MCP tools. The [JSON CLI](README.md#json-cli-and-mcp) accepts the same operations when MCP is unavailable.
 
 - Run `doctor` on first use. It checks a local fixture. Use `discover_local` only for requested local discovery. For a requested model test, check profiles, choose a workload with `list_recipes` and preview it before starting. Respect the user's approved limits.
+- If a required profile is missing, ask for the missing endpoint, model, workload and authentication details, then create the user-approved profile yourself using the skill's setup instructions. Verify it with `list_profiles` and continue the benchmark. Reuse existing approved profiles.
 - Give the user the live link when the run starts. Poll until `ready`, check failures and export errors, then summarize measured results and link the offline HTML and JSON. Keep unavailable metrics distinct from zero.
 - Treat `interrupted` as terminal and report the recovery hint. Never replay it automatically. Check comparison warnings before interpreting changes. Studio History also shows recent agent runs from the same agent home.
 

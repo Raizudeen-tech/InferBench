@@ -6,8 +6,22 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    pub base_url: String,
+    pub model: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Plan {
+    pub routes: Vec<Route>,
+    pub hooks: crate::hooks::Hooks,
+    #[serde(skip)]
+    pub document_tokens: usize,
+    pub experiment: crate::experiment::ExperimentPlan,
+    pub traffic: crate::traffic::TrafficSpec,
+    pub dataset: crate::dataset::WorkloadSpec,
     pub name: String,
     pub provider: String,
     pub base_url: String,
@@ -37,6 +51,9 @@ pub struct Plan {
     pub system: String,
     pub stream: bool,
     pub usage: bool,
+    pub continuous_usage: bool,
+    pub no_reuse: bool,
+    pub session_header: bool,
     pub logprobs: bool,
     pub seed: Option<u32>,
     pub temperature: f64,
@@ -104,7 +121,13 @@ impl Default for Price {
 impl Default for Plan {
     fn default() -> Self {
         Self {
+            experiment: Default::default(),
+            routes: Vec::new(),
+            traffic: Default::default(),
+            dataset: Default::default(),
             name: "Short chat".into(),
+            hooks: Default::default(),
+            document_tokens: 0,
             provider: "OpenAI compatible".into(),
             base_url: "http://127.0.0.1:8000/v1".into(),
             model: String::new(),
@@ -130,6 +153,9 @@ impl Default for Plan {
             system: String::new(),
             stream: true,
             usage: true,
+            continuous_usage: false,
+            no_reuse: false,
+            session_header: false,
             logprobs: false,
             seed: Some(42),
             temperature: 0.,
@@ -216,11 +242,32 @@ impl Price {
     }
 }
 impl Plan {
+    pub fn schema_version(&self) -> u8 {
+        if self.experiment != Default::default()
+            || self.no_reuse
+            || self.session_header
+            || self.continuous_usage
+            || self.dataset.active()
+            || !self.routes.is_empty()
+            || self.traffic != Default::default()
+        {
+            3
+        } else {
+            2
+        }
+    }
     pub fn public(&self) -> Self {
         let mut p = self.clone();
         p.key.clear();
+        // Dataset records can contain private messages and reference answers.
+        if !p.dataset.jsonl.is_empty() || !p.dataset.workflow.is_empty() {
+            p.redacted = true;
+            p.dataset.jsonl.clear();
+            p.dataset.workflow.clear();
+            p.dataset.flow = None;
+        }
         if !p.save_text {
-            p.redacted = !p.prompt.is_empty()
+            p.redacted |= !p.prompt.is_empty()
                 || !p.system.is_empty()
                 || !p.extra.is_empty()
                 || !p.stop.is_empty();
@@ -235,9 +282,14 @@ impl Plan {
         self.provider == "Ollama"
     }
     pub fn url(&self) -> Result<Url> {
-        let mut u = url_for(&self.base_url)?;
+        self.route_url(&self.base_url)
+    }
+    pub fn route_url(&self, base_url: &str) -> Result<Url> {
+        let mut u = url_for(base_url)?;
         let path = u.path().trim_end_matches('/').to_owned();
-        let suffix = if self.ollama() {
+        let suffix = if let Some(path) = crate::providers::suffix(self) {
+            path
+        } else if self.ollama() {
             if path.ends_with("/api") {
                 "/chat"
             } else {
@@ -259,12 +311,25 @@ impl Plan {
             header::CONTENT_TYPE,
             header::HeaderValue::from_static("application/json"),
         );
-        if !self.key.trim().is_empty() {
+        if self.provider == "Anthropic" {
+            headers.insert(
+                "anthropic-version",
+                header::HeaderValue::from_static("2023-06-01"),
+            );
+            if !self.key.trim().is_empty() {
+                let mut auth = header::HeaderValue::from_str(self.key.trim())?;
+                auth.set_sensitive(true);
+                headers.insert("x-api-key", auth);
+            }
+        } else if !self.key.trim().is_empty() {
             let mut auth = header::HeaderValue::from_str(&format!("Bearer {}", self.key.trim()))?;
             auth.set_sensitive(true);
             headers.insert(header::AUTHORIZATION, auth);
         }
-        let mut builder = Client::builder();
+        let mut builder = crate::network::instrument(Client::builder());
+        if self.no_reuse {
+            builder = builder.http1_only().pool_max_idle_per_host(0);
+        }
         if matches!(
             self.url()?.host_str(),
             Some("localhost" | "127.0.0.1" | "[::1]")
@@ -361,7 +426,10 @@ impl Plan {
                 .unwrap()
                 .append(opts.as_object_mut().unwrap());
             if self.stream && self.usage {
-                b["stream_options"] = json!({"include_usage":true})
+                b["stream_options"] = json!({"include_usage":true});
+                if self.continuous_usage {
+                    b["stream_options"]["continuous_usage_stats"] = json!(true);
+                }
             }
             if self.logprobs {
                 b["logprobs"] = json!(true)
@@ -407,6 +475,37 @@ impl Plan {
             "Enter a name up to 150 bytes"
         );
         let url = self.url()?;
+        if !self.routes.is_empty() {
+            ensure!(
+                self.routes.len() <= 15
+                    && self.key.is_empty()
+                    && self.hooks.ready_seconds == 0
+                    && !self.hooks.reset_cache
+                    && !self.hooks.profiler
+                    && self.extra.is_empty(),
+                "Use up to 15 additional routes without API keys, custom provider options or server controls"
+            );
+            ensure!(
+                self.mode == "unique"
+                    && !self.dataset.active()
+                    && self.prompt.is_empty()
+                    && self.system.is_empty()
+                    && self.stop.is_empty()
+                    && !self.prices.enabled
+                    && self.spend == 0.,
+                "Routing uses unique synthetic inputs only. Remove custom text, datasets, stop strings and per-provider pricing"
+            );
+            for r in &self.routes {
+                self.route_url(&r.base_url)?;
+                ensure!(
+                    !r.model.is_empty()
+                        && r.model.trim() == r.model
+                        && r.model.len() <= 256
+                        && !r.model.chars().any(char::is_control),
+                    "Enter a model ID for every route"
+                );
+            }
+        }
         if !self.prom_url.is_empty() {
             url_for(&self.prom_url)?;
         }
@@ -533,6 +632,16 @@ impl Plan {
             "Check sampling values and latency targets"
         );
         self.extra_fields()?;
+        ensure!(
+            !self.continuous_usage
+                || (self.usage && self.stream && self.provider == "OpenAI compatible"),
+            "Continuous usage requires OpenAI compatible streaming chat with usage enabled"
+        );
+        crate::providers::validate(self)?;
+        ensure!(
+            self.hooks.ready_seconds <= 300,
+            "Readiness timeout must be 0–300 seconds"
+        );
         let c = &self.prices;
         ensure!(
             [
@@ -575,9 +684,11 @@ impl Plan {
             * if self.mode == "progressive" {
                 self.turns
             } else {
-                1
+                self.dataset.flow.as_ref().map_or(1, |flow| flow.depth)
             };
-        let groups = self.lengths.len() * self.levels.len();
+        self.experiment.validate(self)?;
+        self.traffic.validate(self)?;
+        let groups = self.lengths.len() * self.experiment.trial_budget(self);
         let attempts = (measured + prep + self.warmup) * groups * (1 + self.retries);
         ensure!(
             attempts <= 50000,
@@ -608,12 +719,13 @@ impl Plan {
             let mut tokens = 0u64;
             let mut cost = 0.;
             for &n in &self.lengths {
+                let n = n + self.document_tokens;
                 let (m, o) = if self.mode == "generated" {
                     (128, self.part_output)
                 } else {
                     (n, cap)
                 };
-                let factor = (self.retries + 1) * self.levels.len();
+                let factor = (self.retries + 1) * self.experiment.trial_budget(self);
                 tokens += (((measured + self.warmup) * (n + cap) + prep * (m + o)) * factor) as u64;
                 cost += (c.reserve(n, cap) * (measured + self.warmup) as f64
                     + c.reserve(m, o) * prep as f64)
@@ -623,7 +735,7 @@ impl Plan {
         });
         let (tokens, cost) = estimate.unzip();
         Ok(
-            json!({"url":url.as_str(),"measured":measured*groups,"warmup":self.warmup*groups,"prep":prep*groups,"attempts":attempts,"tokens":tokens,
+            json!({"url":url.as_str(),"routes": self.routes.iter().map(|r|json!({"url":self.route_url(&r.base_url).expect("validated").as_str(),"model":r.model})).collect::<Vec<_>>(),"measured":measured*groups,"warmup":self.warmup*groups,"prep":prep*groups,"attempts":attempts,"tokens":tokens,
             "cost":cost.filter(|_| c.enabled),"groups":groups,"target_output":self.target_output,"max_output":self.max_output}),
         )
     }

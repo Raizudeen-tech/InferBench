@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useMemo, type ReactNode } from 'react'
+import { useEffect, useRef, useState, useMemo } from 'react'
 import {
   Activity,
   AlertCircle,
@@ -18,13 +18,10 @@ import {
   Server,
   ArrowUpRight,
 } from 'lucide-react'
-import * as echarts from 'echarts/core'
-import { LineChart, BarChart } from 'echarts/charts'
-import { GridComponent, TooltipComponent, LegendComponent } from 'echarts/components'
-import { CanvasRenderer } from 'echarts/renderers'
 import {
   stats,
   byteToText,
+  deliveryMetrics,
   thinkingLabel,
   download,
   explainResults,
@@ -46,166 +43,10 @@ import {
 } from './data'
 import { Select } from './editor'
 import { cause, issueKey, summarizeIssues } from './issues'
-echarts.use([LineChart, BarChart, GridComponent, TooltipComponent, LegendComponent, CanvasRenderer])
-const colors = ['#008a72', '#6978dc', '#df8e4a', '#5f708a']
-type Series = { name: string; data: (number | null)[]; bar?: boolean }
-export function Chart({
-  labels,
-  series,
-  unit = '',
-  height = 234,
-}: {
-  labels: string[]
-  series: Series[]
-  unit?: string
-  height?: number
-}) {
-  const ref = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    const el = ref.current!
-    const c = echarts.init(el)
-    const watch = new ResizeObserver(() => c.resize())
-    watch.observe(el)
-    return () => {
-      watch.disconnect()
-      c.dispose()
-    }
-  }, [])
-  useEffect(() => {
-    const c = echarts.getInstanceByDom(ref.current!)
-    const axis = { color: '#748196', fontSize: 11, fontFamily: 'Segoe UI, sans-serif' }
-    c?.setOption(
-      {
-        animation: false,
-        color: colors,
-        grid: { left: 5, right: 14, bottom: 6, top: 44, containLabel: true },
-        tooltip: {
-          trigger: 'axis',
-          renderMode: 'richText',
-          valueFormatter: (v: number) => num(v, 2) + ' ' + unit,
-        },
-        legend: {
-          left: 0,
-          top: 0,
-          itemWidth: 10,
-          itemHeight: 8,
-          icon: 'roundRect',
-          textStyle: { ...axis, fontSize: 12, color: '#445167' },
-        },
-        xAxis: {
-          type: 'category',
-          data: labels,
-          boundaryGap: labels.length === 1 || series.some((s) => s.bar),
-          axisLabel: { ...axis, hideOverlap: true, margin: 12 },
-          axisTick: { show: false },
-          axisLine: { lineStyle: { color: '#e4e9ed' } },
-        },
-        yAxis: {
-          type: 'value',
-          axisLabel: { ...axis, formatter: (v: number) => num(v, 3) },
-          splitLine: { lineStyle: { type: 'dashed', color: '#e4e9ed' } },
-        },
-        series: series.map((s, i) => ({
-          type: s.bar ? 'bar' : 'line',
-          name: s.name,
-          data: s.data,
-          barMaxWidth: 30,
-          smooth: 0.23,
-          showSymbol: labels.length < 35,
-          symbol: 'circle',
-          symbolSize: 7,
-          itemStyle: s.bar
-            ? { borderRadius: [4, 4, 0, 0] }
-            : { borderWidth: 1.5, borderColor: '#fff' },
-          lineStyle: { width: 2.6 },
-          areaStyle:
-            i || s.bar
-              ? undefined
-              : {
-                  color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-                    { offset: 0, color: '#13ae882f' },
-                    { offset: 1, color: '#13ae8803' },
-                  ]),
-                },
-        })),
-      },
-      true,
-    )
-  }, [series, labels, unit])
-  return (
-    <div className="chart" style={{ height }}>
-      <div ref={ref} style={{ height: '100%' }} />
-      {!series.some((s) => s.data.some(Number.isFinite)) && (
-        <div className="empty">No reported values</div>
-      )}
-    </div>
-  )
-}
-export function Panel({
-  title,
-  subtitle,
-  action,
-  children,
-}: {
-  title: string
-  subtitle?: string
-  action?: ReactNode
-  children: ReactNode
-}) {
-  return (
-    <section className="card pad">
-      <div className="heading">
-        <div>
-          <h3>{title}</h3>
-          {subtitle && <small>{subtitle}</small>}
-        </div>
-        {action}
-      </div>
-      {children}
-    </section>
-  )
-}
-export function Table({ heads, rows }: { heads: string[]; rows: ReactNode[][] }) {
-  return (
-    <div className="scroll">
-      <table>
-        <thead>
-          <tr>
-            {heads.map((h) => (
-              <th key={h}>{h}</th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((r, i) => (
-            <tr key={i}>
-              {r.map((v, j) => (
-                <td key={j}>{v}</td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      {!rows.length && <p>No results yet.</p>}
-    </div>
-  )
-}
-export function Metrics({ items }: { items: [string, string, string, ReactNode][] }) {
-  return (
-    <div className="metrics">
-      {items.map(([title, value, hint, icon]) => (
-        <div className="card metric" key={title}>
-          <div>
-            {title}
-            <i>{icon}</i>
-          </div>
-          <strong>{value}</strong>
-          <small>{hint}</small>
-        </div>
-      ))}
-    </div>
-  )
-}
+import { Chart, Panel, Table, Metrics } from './charts'
+import { ExperimentReport, StreamingReport, RequestDiagnostics, Energy } from './analysis'
+export { Chart, Panel, Table, Metrics } from './charts'
+
 const ms = (v: number | null) => (v != null ? num(v) + ' ms' : '—')
 const pct = (v: number | null) => (v != null ? num(v) + '%' : '—')
 const signed = (n: number) => (n > 0 ? '+' : '') + num(n)
@@ -213,7 +54,11 @@ function ModelResponse({ row }: { row: Row }) {
   const [escaped, setEscaped] = useState(false)
   const reply = row.response
   if (typeof reply !== 'string')
-    return <p>Response text was not saved. Enable Save model responses in Quick setup for future runs.</p>
+    return (
+      <p>
+        Response text was not saved. Enable Save model responses in Quick setup for future runs.
+      </p>
+    )
   if (!reply.length) return <p>No visible response was received.</p>
   return (
     <section className="model-response">
@@ -221,16 +66,26 @@ function ModelResponse({ row }: { row: Row }) {
         <h3>Model response</h3>
         <div className="flex">
           <label className="check">
-            <input type="checkbox" checked={escaped} onChange={(e) => setEscaped(e.target.checked)} />
+            <input
+              type="checkbox"
+              checked={escaped}
+              onChange={(e) => setEscaped(e.target.checked)}
+            />
             Show escapes
           </label>
-          <button onClick={() => download('response-' + row.group + '-' + row.index + '.txt', reply, 'text/plain')}>
+          <button
+            onClick={() =>
+              download('response-' + row.group + '-' + row.index + '.txt', reply, 'text/plain')
+            }
+          >
             <ArrowDownToLine /> Text
           </button>
         </div>
       </div>
       <pre tabIndex={0}>{escaped ? JSON.stringify(reply) : reply}</pre>
-      {row.response_truncated && <small>Only the beginning was saved because the report reached its text limit.</small>}
+      {row.response_truncated && (
+        <small>Only the beginning was saved because the report reached its text limit.</small>
+      )}
       {row.finish_reason === 'length' && <small>The server stopped at a length limit.</small>}
     </section>
   )
@@ -247,7 +102,9 @@ function ThinkingMetrics({ rows, single = false }: { rows: Row[]; single?: boole
       <div>
         <small>{label}</small>
         <strong>{d.count ? num(d.p50) + unit : '—'}</strong>
-        <small>{d.count ? source + (single ? '' : ' · ' + d.count + ' samples') : 'Unavailable'}</small>
+        <small>
+          {d.count ? source + (single ? '' : ' · ' + d.count + ' samples') : 'Unavailable'}
+        </small>
       </div>
     )
   }
@@ -259,40 +116,89 @@ function ThinkingMetrics({ rows, single = false }: { rows: Row[]; single?: boole
       <h3>{single ? 'Thinking' : 'Thinking · P50 per successful reply'}</h3>
       <div className="request-timing">
         {metric('reasoning_tokens', 'Thinking tokens', 'Measured · provider')}
-        {hasEstimate && metric('estimated_reasoning_tokens', 'Thinking tokens', 'Estimated · tokenizer')}
+        {hasEstimate &&
+          metric('estimated_reasoning_tokens', 'Thinking tokens', 'Estimated · tokenizer')}
         {providerTime && metric('reasoning_ms', 'Thinking time', 'Measured · provider', ' ms')}
         {metric('reasoning_window_ms', 'Reasoning to answer', 'Measured · stream', ' ms')}
-        {providerRate && metric('reasoning_tokens_per_second', 'Thinking tok/s', 'Measured · provider')}
+        {providerRate &&
+          metric('reasoning_tokens_per_second', 'Thinking tok/s', 'Measured · provider')}
         {(!providerRate || rows.some((a) => a.estimated_reasoning_tokens_per_second != null)) &&
           metric('estimated_reasoning_tokens_per_second', 'Thinking tok/s', 'Estimated')}
         {metric('reasoning_events', 'Reasoning events', 'Measured · stream')}
       </div>
       <small>
-        {hasEstimate && 'Estimated tokens subtract locally tokenized answer text from completion usage. Formatting can affect this count. '}
-        {row && row.reasoning_tokens == null && !hasEstimate && 'The provider supplied no recognized thinking count. '}
-        {row && row.reasoning_events > 0 && row.reasoning_tokens == null && !hasEstimate &&
+        {hasEstimate &&
+          'Estimated tokens subtract locally tokenized answer text from completion usage. Formatting can affect this count. '}
+        {row &&
+          row.reasoning_tokens == null &&
+          !hasEstimate &&
+          'The provider supplied no recognized thinking count. '}
+        {row &&
+          row.reasoning_events > 0 &&
+          row.reasoning_tokens == null &&
+          !hasEstimate &&
           'Estimation needs a matching tokenizer and completion usage on a successful text reply. '}
-        The stream interval starts at the first explicit reasoning event and ends at the first visible answer.
-        Empty events and time before the answer alone cannot establish thinking time.
+        The stream interval starts at the first explicit reasoning event and ends at the first
+        visible answer. Empty events and time before the answer alone cannot establish thinking
+        time.
       </small>
-      {meta && <details>
-        <summary>Stream diagnostics</summary>
-        <div>Empty deltas before text · {num(meta.empty_deltas_before_text)}</div>
-        <div>Recognized reply fields · {fields(meta.delta_fields)}</div>
-        <div>Recognized usage fields · {fields(meta.usage_fields)}</div>
-        {meta.other_fields && <div>Additional fields were omitted for privacy.</div>}
-      </details>}
+      {meta && (
+        <details>
+          <summary>Stream diagnostics</summary>
+          <div>Empty deltas before text · {num(meta.empty_deltas_before_text)}</div>
+          <div>Recognized reply fields · {fields(meta.delta_fields)}</div>
+          <div>Recognized usage fields · {fields(meta.usage_fields)}</div>
+          {meta.other_fields && <div>Additional fields were omitted for privacy.</div>}
+        </details>
+      )}
     </section>
   )
 }
 
 function RequestTiming({ row }: { row: Row }) {
+  const d = deliveryMetrics(row)
   return (
     <div className="request-timing">
-      <div><small>First byte</small><strong>{ms(row.ttfb)}</strong></div>
-      <div><small>First visible token</small><strong>{ms(row.ttft)}</strong></div>
-      <div><small>Byte to text</small><strong>{ms(byteToText(row))}</strong></div>
-      <div><small>Events before text</small><strong>{num(row.events_before_text)}</strong></div>
+      <div>
+        <small>First byte</small>
+        <strong>{ms(row.ttfb)}</strong>
+      </div>
+      <div>
+        <small>First visible token</small>
+        <strong>{ms(row.ttft)}</strong>
+      </div>
+      <div>
+        <small>Byte to text</small>
+        <strong>{ms(byteToText(row))}</strong>
+      </div>
+      <div>
+        <small>Events before text</small>
+        <strong>{num(row.events_before_text)}</strong>
+      </div>
+      {d.content_latency_ms != null && (
+        <>
+          <div>
+            <small>Time to last text</small>
+            <strong>{ms(d.content_latency_ms)}</strong>
+          </div>
+          <div>
+            <small>Stream tail</small>
+            <strong>{ms(d.stream_tail_ms)}</strong>
+          </div>
+          <div>
+            <small>Tok/s to last text</small>
+            <strong>{num(d.content_output_tok_per_sec, 2)}</strong>
+          </div>
+          <div>
+            <small>{d.estimated_tpot_ms == null ? 'Time per token' : 'Estimated TPOT'}</small>
+            <strong>
+              {d.estimated_tpot_ms == null
+                ? ms(row.tpot)
+                : '≈ ' + num(d.estimated_tpot_ms, 2) + ' ms'}
+            </strong>
+          </div>
+        </>
+      )}
     </div>
   )
 }
@@ -480,6 +386,7 @@ function Requests({ run, initial }: { run: Run; initial: string }) {
                     prepare: 'Preparation',
                     pressure: 'Pressure',
                     retry: 'Retries',
+                    drop: 'Dropped arrivals',
                   }),
               errors: 'Errors & cancellations',
             }}
@@ -490,6 +397,8 @@ function Requests({ run, initial }: { run: Run; initial: string }) {
       <Table
         heads={[
           'Request',
+          ...((p.experiment?.trials ?? 1) > 1 ? ['Trial'] : []),
+          ...(p.dataset?.hash ? ['Grade'] : []),
           'Stage',
           'Status',
           'Response',
@@ -517,6 +426,8 @@ function Requests({ run, initial }: { run: Run; initial: string }) {
             #{r.group}.{r.index}
             {r.turn > 1 ? '.' + r.turn : ''} <ArrowUpRight />
           </button>,
+          ...((p.experiment?.trials ?? 1) > 1 ? [r.trial] : []),
+          ...(p.dataset?.hash ? [r.grade ?? '—'] : []),
           r.phase,
           r.status === 'ok' ? (
             <span className="badge">ok</span>
@@ -529,21 +440,28 @@ function Requests({ run, initial }: { run: Run; initial: string }) {
             </button>
           ),
           typeof r.response === 'string' && r.response.length > 0 ? (
-            <button className="link" onClick={() => inspect(r)}>View reply <ArrowUpRight /></button>
-          ) : '—',
+            <button className="link" onClick={() => inspect(r)}>
+              View reply <ArrowUpRight />
+            </button>
+          ) : (
+            '—'
+          ),
           ms(r.ttfb),
           ms(r.ttft),
           ms(byteToText(r)),
           ...(run.legacy ? [latencyResult(r, p)] : []),
           ...(p.target_output ? [num(r.target_output)] : []),
-          r.status === 'ok' && r.output_tokens == null && r.local_visible != null
+          r.status === 'ok' &&
+          r.output_tokens == null &&
+          r.local_visible != null &&
+          !['Embeddings', 'Rerank'].includes(p.provider)
             ? '≈ ' + num(r.local_visible)
             : num(r.output_tokens),
           ...(p.target_output ? [r.target_delta == null ? '—' : signed(r.target_delta)] : []),
           r.finish_reason ?? '—',
           num(r.completion_tokens) + ' / ' + (r.cap == null && !run.legacy ? 'Model' : num(r.cap)),
           r.http_status ?? '—',
-          num(r.target),
+          num(r.sampled_input ?? r.target),
           num(r.input_tokens),
           num(r.cached_tokens),
           num(r.reasoning_tokens),
@@ -553,16 +471,17 @@ function Requests({ run, initial }: { run: Run; initial: string }) {
           money(r.cost?.total, p.prices),
         ])}
       />
-      {data.some(
-        (r) => r.status === 'ok' && r.output_tokens == null && r.local_visible != null,
-      ) && (
-        <small>
-          ≈ uses a character estimate. Estimates are excluded from target comparisons and
-          throughput.
-        </small>
-      )}
+      {!['Embeddings', 'Rerank'].includes(p.provider) &&
+        data.some(
+          (r) => r.status === 'ok' && r.output_tokens == null && r.local_visible != null,
+        ) && (
+          <small>
+            ≈ uses a character estimate. Estimates are excluded from target comparisons and
+            throughput.
+          </small>
+        )}
       <div className="pager">
-        <small>{data.length} attempts</small>
+        <small>{data.length} records</small>
         <button disabled={index === 0} onClick={() => show(index - 1)}>
           Previous
         </button>
@@ -583,12 +502,14 @@ function Requests({ run, initial }: { run: Run; initial: string }) {
             <div className="heading">
               <h2>
                 Request {selected.group}.{selected.index}
+                {selected.trial && ' · Trial ' + selected.trial}
               </h2>
               <button autoFocus aria-label="Close request details" onClick={() => inspect(null)}>
                 <X />
               </button>
             </div>
             <RequestTiming row={selected} />
+            <RequestDiagnostics row={selected} />
             <ThinkingMetrics rows={[selected]} single />
             <ModelResponse row={selected} />
             {selected.target_output != null && (
@@ -634,12 +555,14 @@ function Requests({ run, initial }: { run: Run; initial: string }) {
                 <p>{cause(selected)[1]}</p>
               </section>
             )}
-            {Object.entries(selected).filter(([k]) => !['response', 'response_truncated', 'stream_metadata'].includes(k)).map(([k, v]) => (
-              <div className="pair" key={k}>
-                <small>{k.replaceAll('_', ' ')}</small>
-                <b>{typeof v === 'object' && v ? JSON.stringify(v) : String(v ?? '—')}</b>
-              </div>
-            ))}
+            {Object.entries(selected)
+              .filter(([k]) => !['response', 'response_truncated', 'stream_metadata'].includes(k))
+              .map(([k, v]) => (
+                <div className="pair" key={k}>
+                  <small>{k.replaceAll('_', ' ')}</small>
+                  <b>{typeof v === 'object' && v ? JSON.stringify(v) : String(v ?? '—')}</b>
+                </div>
+              ))}
           </div>
         </div>
       )}
@@ -647,7 +570,7 @@ function Requests({ run, initial }: { run: Run; initial: string }) {
   )
 }
 function Usage({ r }: { r: Run }) {
-  const rows = r.rows,
+  const rows = r.rows.filter((row) => row.phase !== 'drop'),
     p = r.plan.prices
   const total = known(rows, (r) => r.cost?.total),
     hit = known(rows, (r) => r.cached_tokens),
@@ -861,6 +784,7 @@ function Hardware({ r }: { r: Run }) {
                   <small>GPU {i} · VRAM · power</small>
                   <b>
                     {num(d.gpu)}% · {num(d.vram)} / {num(d.capacity)} MiB · {num(d.watts)} W
+                    {d.temperature_c != null && ' · ' + num(d.temperature_c) + ' °C'}
                   </b>
                 </div>
               ))}
@@ -906,7 +830,11 @@ function Performance({ r }: { r: Run }) {
     ['Time to first visible token', 'ttft'],
     ['First byte to visible text', 'byte_to_text_ms'],
     ['End-to-end latency', 'latency'],
+    ['Time to last text', 'content_latency_ms'],
+    ['Stream tail', 'stream_tail_ms'],
+    ['Tok/s to last text per request', 'content_output_tok_per_sec'],
     ['Time per output token', 'tpot'],
+    ['Estimated TPOT (first chunk assumed to be one token)', 'estimated_tpot_ms'],
     ['Longest stream gap', 'longest_gap_ms'],
     ['Decode tokens/s', 'decode'],
     ['Prompt processing (tok/s)', 'prompt'],
@@ -919,13 +847,73 @@ function Performance({ r }: { r: Run }) {
     ...a,
     byte_to_text_ms: byteToText(a),
     ...promptMetrics(a),
+    ...deliveryMetrics(a),
     decode: a.tpot ? 1000 / a.tpot : null,
   }))
+  if (['Embeddings', 'Rerank'].includes(p.provider)) {
+    return (
+      <>
+        <Metrics
+          items={[
+            ['Requests/s', num(s.rps, 3), 'Successful retrievals', <Activity />],
+            ['First byte', ms(s.ttfb.p50), 'Median time to first byte', <Timer />],
+            ['Latency', ms(s.latency.p95), 'P95 · end to end', <Clock3 />],
+            [
+              'Success rate',
+              pct(s.r.length ? (100 * s.ok.length) / s.r.length : null),
+              num(s.ok.length) + ' of ' + num(s.r.length) + ' measured',
+              <CheckCheck />,
+            ],
+          ]}
+        />
+        <Panel
+          title={p.provider === 'Embeddings' ? 'Embedding requests' : 'Reranking requests'}
+          subtitle="Successful requests in dispatch order · end-to-end latency"
+        >
+          <Chart
+            labels={ordered.map((_, i) => '#' + (i + 1))}
+            series={[{ name: 'Latency', data: ordered.map((v) => v.latency) }]}
+            unit="ms"
+          />
+          <p>
+            Retrieval does not generate answer text. First-token timing and output speed are
+            unavailable. Reports omit vectors and ranked passages.
+          </p>
+        </Panel>
+        <Panel title="Performance by group">
+          <Table
+            heads={[
+              'Input target',
+              'Concurrency',
+              'Successful',
+              'Req/s',
+              'P50 latency',
+              'P95 latency',
+              'P99 latency',
+              'Mean input tokens',
+            ]}
+            rows={all.map((a) => [
+              num(a.target),
+              a.level + '×',
+              a.ok.length + ' / ' + a.r.length,
+              num(a.rps, 3),
+              ms(a.latency.p50),
+              ms(a.latency.p95),
+              ms(a.latency.p99),
+              num(dist(a.ok, 'input_tokens').mean),
+            ])}
+          />
+        </Panel>
+        {(p.monitor || p.prom_url || r.samples.length > 0) && <Hardware r={r} />}
+        <Energy energy={r.energy} />
+      </>
+    )
+  }
   return (
     <>
       <Metrics
         items={[
-          ['Throughput', num(s.rate), 'Visible tokens / second', <Activity />],
+          ['Throughput', num(s.rate), 'Visible tok/s · full window', <Activity />],
           ['First visible token', ms(s.ttft.p50), 'P50 · ' + ms(s.ttft.p95) + ' P95', <Timer />],
           ['Latency', ms(s.latency.p95), 'P95 · end to end', <Clock3 />],
           [
@@ -949,15 +937,38 @@ function Performance({ r }: { r: Run }) {
           </>
         ) : (
           <div className="request-timing">
-            <div><small>P50 first byte</small><strong>{ms(s.ttfb.p50)}</strong></div>
-            <div><small>P50 first visible token</small><strong>{ms(s.ttft.p50)}</strong></div>
-            <div><small>P50 byte to text</small><strong>{ms(s.byteToText.p50)}</strong></div>
-            <div><small>Paired samples</small><strong>{s.byteToText.count} / {s.ok.length}</strong></div>
+            <div>
+              <small>P50 first byte</small>
+              <strong>{ms(s.ttfb.p50)}</strong>
+            </div>
+            <div>
+              <small>P50 first visible token</small>
+              <strong>{ms(s.ttft.p50)}</strong>
+            </div>
+            <div>
+              <small>P50 byte to text</small>
+              <strong>{ms(s.byteToText.p50)}</strong>
+            </div>
+            <div>
+              <small>Paired samples</small>
+              <strong>
+                {s.byteToText.count} / {s.ok.length}
+              </strong>
+            </div>
           </div>
         )}
         {s.r.length > 1 && <ThinkingMetrics rows={s.ok} />}
-        <small>Both clocks start at dispatch. The first byte may carry metadata. The first visible token requires streamed answer text.
-          {s.r.length > 1 && s.r.some((row) => row.response) && ' Open Requests to read individual replies.'}</small>
+        <small>
+          Both clocks start at dispatch. The first byte may carry metadata. The first visible token
+          requires streamed answer text.
+          {s.streamTail.count > 0 &&
+            ' End-to-end latency includes the stream tail from the last text to completion. Tok/s to last text excludes that tail.'}
+          {s.estimatedTpot.count > 0 &&
+            ' When the first chunk size is missing, estimated TPOT assumes one token in that chunk. Goodput requires measured TPOT.'}
+          {s.r.length > 1 &&
+            s.r.some((row) => row.response) &&
+            ' Open Requests to read individual replies.'}
+        </small>
       </section>
       {r.id !== 0 && !active(r) && filter === 'all' && (
         <div className="note interpretation">
@@ -1055,7 +1066,15 @@ function Performance({ r }: { r: Run }) {
           action={
             <Select
               value={metric}
-              options={{ ttfb: 'First byte', ttft: 'First visible token', latency: 'Total latency', tpot: 'Per token' }}
+              options={{
+                ttfb: 'First byte',
+                ttft: 'First visible token',
+                latency: 'Total latency',
+                tpot: 'Per token',
+                first_generated_ms: 'First generated',
+                second_chunk_ms: 'Second chunk',
+                dispatch_lag_ms: 'Dispatch lag',
+              }}
               set={set}
             />
           }
@@ -1079,7 +1098,7 @@ function Performance({ r }: { r: Run }) {
       </div>
       <Panel
         title="Performance by group"
-        subtitle="Measured calls only · goodput requires both latency targets"
+        subtitle="Measured calls only · goodput requires all configured latency targets"
       >
         <Table
           heads={[
@@ -1098,9 +1117,10 @@ function Performance({ r }: { r: Run }) {
             'P50 TTFT',
             'P95 TTFT',
             'P50 TPOT',
+            ...(s.estimatedTpot.count ? ['P50 estimated TPOT'] : []),
             'Good req/s',
             'Cached',
-            'Recall',
+            s.gradedAccuracy == null ? 'Recall' : 'Accuracy',
           ]}
           rows={g.map((a) => [
             num(a.target),
@@ -1120,9 +1140,10 @@ function Performance({ r }: { r: Run }) {
             ms(a.ttft.p50),
             ms(a.ttft.p95),
             ms(a.tpot.p50),
+            ...(s.estimatedTpot.count ? [ms(a.estimatedTpot.p50)] : []),
             num(a.good, 2),
             pct(a.hit),
-            pct(a.accuracy),
+            pct(a.gradedAccuracy ?? a.accuracy),
           ])}
         />
       </Panel>
@@ -1143,8 +1164,8 @@ function Performance({ r }: { r: Run }) {
         />
         <p>
           TTFT starts at dispatch and ends at the first visible text. TPOT requires a known first
-          chunk size and a later text event. Enable logprobs when supported. Missing usage is shown
-          as —.
+          chunk size and a later text event. Use per-chunk usage, logprobs or a matching local
+          tokenizer. Missing usage is shown as —.
         </p>
       </Panel>
       {s.r.length > 0 && (
@@ -1223,6 +1244,7 @@ function Performance({ r }: { r: Run }) {
         </Panel>
       )}
       {(p.monitor || p.prom_url) && <Hardware r={r} />}
+      <Energy energy={r.energy} />
     </>
   )
 }
@@ -1257,9 +1279,27 @@ export function Results({ run: r, page, offline, control, reuse, notify }: Resul
     set('Requests')
     requestAnimationFrame(() => log.current?.focus())
   }
-  const tabs = ['Performance', 'Tokens & cost', 'Requests', 'Configuration']
+  const tabs = [
+    'Performance',
+    ...(r.experiment ||
+    r.rows.some((row) => row.grade || row.scheduled_ms != null || row.phase === 'drop')
+      ? ['Experiment']
+      : []),
+    ...(r.rows.some(
+      (row) =>
+        row.first_generated_ms != null ||
+        row.visible_tokens_delta != null ||
+        row.draft_tokens != null,
+    )
+      ? ['Streaming']
+      : []),
+    'Tokens & cost',
+    'Requests',
+    'Configuration',
+  ]
   const inProgress = active(r) && !offline
   const n = r.rows.filter((x) => x.phase === 'measure').length
+  const dropped = r.rows.filter((x) => x.phase === 'drop').length
   const show = tab
   return (
     <>
@@ -1318,6 +1358,7 @@ export function Results({ run: r, page, offline, control, reuse, notify }: Resul
                 Export format
               </option>
               <option value="json">JSON</option>
+              <option value="jsonl">Request metrics · JSONL</option>
               <option value="csv">CSV</option>
               {!offline && <option value="html">Offline HTML</option>}
             </select>
@@ -1354,10 +1395,11 @@ export function Results({ run: r, page, offline, control, reuse, notify }: Resul
             <div className="heading">
               <b>{r.detail}</b>
               <small>
-                {n} / {r.preview.measured} measured · {r.active} active · {num(r.elapsed)}s
+                {n} measured{dropped > 0 && ' · ' + dropped + ' dropped'} · up to{' '}
+                {r.preview.measured} planned · {r.active} active · {num(r.elapsed)}s
               </small>
             </div>
-            <progress value={n} max={Math.max(1, r.preview.measured)} />
+            <progress value={n + dropped} max={Math.max(1, r.preview.measured)} />
             <small>
               {num(r.tokens)} tokens {p.max_output == null ? 'reported' : 'used or reserved'}{' '}
               {p.budget ? ' / ' + num(p.budget) : ''} ·{' '}
@@ -1365,7 +1407,7 @@ export function Results({ run: r, page, offline, control, reuse, notify }: Resul
                 ? money(r.spend + r.hourly, p.prices) +
                   (p.max_output == null ? ' known cost' : ' charged or reserved')
                 : 'No pricing configured'}{' '}
-              · {r.rows.length} {r.rows.length === 1 ? 'attempt' : 'attempts'}
+              · {r.rows.length} records
             </small>
           </div>
         )}
@@ -1388,6 +1430,10 @@ export function Results({ run: r, page, offline, control, reuse, notify }: Resul
       )}
       {show === 'Performance' ? (
         <Performance r={display} />
+      ) : show === 'Experiment' ? (
+        <ExperimentReport r={display} />
+      ) : show === 'Streaming' ? (
+        <StreamingReport r={display} />
       ) : show === 'Tokens & cost' ? (
         <Usage r={r} />
       ) : show === 'Requests' ? (

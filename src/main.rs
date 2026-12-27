@@ -1,15 +1,25 @@
 mod agent;
+mod commands;
 mod config;
+mod dataset;
 mod engine;
+mod experiment;
+mod hooks;
 mod lab;
 mod metrics;
+mod network;
 mod output;
 mod plan;
+mod providers;
 mod runner;
 mod sensors;
 mod server;
+mod sessions;
 mod stream;
+mod suite;
 mod thinking;
+mod traces;
+mod traffic;
 mod workload;
 
 use anyhow::{Result, ensure};
@@ -28,6 +38,18 @@ struct Cli {
 enum Command {
     /// Verify local storage, dashboard assets and a built-in loopback benchmark.
     Doctor,
+    /// Validate or run a Studio experiment from local JSON. Use --dry-run to inspect the maximum work.
+    Experiment(commands::Experiment),
+    /// Preview or execute named scenarios and paired or Cartesian sweep axes.
+    Suite(suite::Args),
+    /// Time one direct, unauthenticated HEAD request including DNS, TCP and TLS.
+    NetworkProbe(network::probe::Args),
+    /// Summarize a saved Studio report and optionally enforce regression limits.
+    Analyze(commands::Analyze),
+    /// Interactive terminal chat with per-turn first-visible and completion timings.
+    Chat(commands::Chat),
+    /// Convert a local timestamped trace into an editable Studio plan.
+    Trace(traces::Args),
     /// Run a machine-readable operation. Use --input - for JSON on stdin.
     Agent {
         /// doctor, list-profiles, list-models, discover-local, list-recipes, preview-benchmark, start-benchmark,
@@ -104,6 +126,12 @@ enum Command {
 async fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Doctor => agent::cli("doctor", "{}").await,
+        Command::Experiment(args) => commands::experiment(args).await?,
+        Command::Suite(args) => suite::run(args).await?,
+        Command::NetworkProbe(args) => network::probe::run(args).await?,
+        Command::Analyze(args) => commands::analyze(args)?,
+        Command::Chat(args) => commands::chat(args).await?,
+        Command::Trace(args) => traces::convert(args)?,
         Command::Agent {
             operation, input, ..
         } => agent::cli(&operation, &input).await,

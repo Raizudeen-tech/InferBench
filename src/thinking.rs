@@ -13,6 +13,8 @@ pub struct StreamMetadata {
     #[serde(skip)]
     pub tools: bool,
     #[serde(skip)]
+    pub tool_call: crate::sessions::ToolCall,
+    #[serde(skip)]
     pub first_reasoning_ms: Option<f64>,
     #[serde(skip)]
     pub reasoning_after_text: bool,
@@ -30,6 +32,7 @@ impl StreamMetadata {
     }
 
     pub fn delta(&mut self, delta: &Value, before_text: bool) {
+        self.tool_call.push(&delta["tool_calls"]);
         let Some(obj) = delta.as_object() else { return };
         // Some gateways serialize all optional fields as null instead of {}.
         if before_text && !obj.values().any(Self::populated) {
@@ -79,6 +82,8 @@ impl StreamMetadata {
                 "eval_count",
                 "prompt_eval_count",
                 "prompt_eval_cached_count",
+                "tool_use_prompt_tokens",
+                "speculative_decoding",
             ]
             .into_iter()
             .find(|&k| k == key)
@@ -116,6 +121,7 @@ impl Request {
     /// The interval from the first explicit reasoning event to visible text is
     /// observable. Dividing by it only approximates the provider's generation rate.
     pub fn finish_thinking(&mut self, exact_visible: Option<usize>) {
+        self.finish_diagnostics(exact_visible);
         let meta = &self.stream_metadata;
         if !meta.reasoning_after_text && !meta.tools {
             self.reasoning_window_ms = meta

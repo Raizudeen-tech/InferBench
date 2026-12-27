@@ -48,6 +48,12 @@ You can also use `serve --port 0` to select a free port. Studio listens only on 
 
 Recipes reset the prompt, visible output target and traffic settings, including retries. Studio keeps your connection, completion cap, pricing and budgets. Editing the settings can change the attempt count. Always review the expanded workload. For larger runs see [workload settings](#workload-settings) and [understanding failed requests](#understanding-failed-requests).
 
+## Repeatable experiments
+
+The standalone executable supports [named scenario suites](docs/suite.md), [live agent sessions](docs/sessions.md) and [network diagnostics](docs/network.md). Python is optional for the [media client](docs/media.md), [Kubernetes workers](integrations/README.md#generate-launch-and-collect-kubernetes-jobs), and [trackers and plugins](docs/plugins.md).
+
+Use the **Experiment builder** in Studio to repeat a workload, compare concurrency levels, replay local records or schedule traffic. The [experiment guide](docs/experiments.md) includes a preview you can run offline, timing definitions, capacity requirements and regression checks. See the [trace converter](docs/traces.md) for recorded sessions and the [optional integrations](integrations/README.md) for Python, local templates, tracking, SageMaker and worker jobs.
+
 ## Install a package
 
 A release package includes the CLI, Studio, a local MCP server and agent instructions. It runs without Rust or Node.js. If you only have the repository, [build from source](#build-from-source).
@@ -93,7 +99,7 @@ For a test using an approved profile, try “Use the lab profile and run the cap
 
 Without a profile, an agent can list models and run a single unauthenticated Quick chat request against a standard loopback route. Agent smoke tests use 512 input tokens, no visible length instruction and a 5,120-token completion limit including reasoning. Agent runs require a numeric cap to enforce profile budgets. Set `settings.max_output` to change the cap within approved limits. There are no warm-ups or retries. Specify `Ollama` for port 11434 or use the OpenAI-compatible default at `http://127.0.0.1:8000/v1`.
 
-For larger workloads, custom routes, credentials, or remote targets, **the user** creates a profile in `~/.inferbench/profiles.toml`. Use `inferbench agent list-profiles --json` to see the exact path. The optional `INFERBENCH_HOME` must be an absolute path shared by all clients that should see the same runs. Use a private, trusted directory outside checkouts. Profile limits govern agent calls, and do not restrict a user or shell with direct access to the machine.
+Larger workloads, custom routes, credentials, and remote targets require a user-approved profile in `~/.inferbench/profiles.toml`. When an agent is asked to run a benchmark, it can ask for missing endpoint, model, workload and authentication details, propose limits, create the approved profile on the user's behalf and continue the benchmark. The user can also edit the file directly. Use `inferbench agent list-profiles --json` to see the exact path. The optional `INFERBENCH_HOME` must be an absolute path shared by all clients that should see the same runs. Use a private, trusted directory outside checkouts. Profile limits govern agent calls, and do not restrict a user or shell with direct access to the machine.
 
 ```toml
 [lab]
@@ -172,7 +178,7 @@ After building the UI, run the following from the repository root.
 ```powershell
 cargo test --locked
 cargo build --locked
-node --test tests/metrics.test.js tests/runner.test.js tests/studio.test.js tests/issues.test.js tests/agent.test.js
+node --test tests/metrics.test.js tests/runner.test.js tests/studio.test.js tests/issues.test.js tests/agent.test.js tests/commands.test.js tests/experiments.test.js tests/protocols.test.js tests/sessions.test.js tests/suite.test.js tests/guides.test.js
 ```
 
 The Node integration tests use temporary data and loopback fixtures. They use the debug executable by default. Set `INFERBENCH_BIN` to test another binary. No model or external API is needed.
@@ -242,7 +248,7 @@ Without a completion limit, Studio cannot preview a total token count or maximum
 - **Cache lab.** Compare a fresh record with exact repeats, varied suffixes, edits at three positions, delayed repeats, intervening documents or parallel reuse. Sequential probes run one at a time. Use concurrent reuse for simultaneous calls. A faster repeat alone cannot establish a cache hit. Provider-reported positive cached tokens indicate reuse. Zero means the provider reported none. Missing evidence stays unavailable. A service can already have a warm cache before a run.
 - **Accounting.** Completion includes reported reasoning. Cached input and write tokens replace the corresponding standard input charge. Reasoning replaces the corresponding output charge. Configure the same rate for categories with no price difference. Missing breakdowns use standard rates and are flagged when they affect the estimate. Missing usage totals leave billed token cost unavailable. Compute time includes preparation, pauses and drain. The long-context multiplier applies to all token rates above the input threshold.
 - **Limits.** When a completion cap is set, new calls reserve estimated input plus the full output cap and the highest configured applicable token rates. Actual usage replaces reservations when known. Missing usage retains the reservation. Limits constrain new dispatch and cannot guarantee a final bill. Preview figures use targets, with preparation and retries. A provider may count more tokens. Use provider-side spending controls for hard financial limits.
-- **Reporting.** Performance uses measured requests. The ledger includes warm-up, generation, cache pressure and retries. The aggregate timing window spans the first measured dispatch through the last measured completion, including intervening delays. Streaming TTFT uses the first visible text. TPOT requires the first chunk's token count from logprobs or matching local tokenization. Native Ollama can also supply load, prefill and decode durations.
+- **Reporting.** Performance uses measured requests. The ledger includes warm-up, generation, cache pressure and retries. The aggregate timing window spans the first measured dispatch through the last measured completion, including intervening delays. Streaming TTFT uses the first visible text. TPOT uses a first chunk count from logprobs, cumulative usage on the first text event or a matching local tokenizer. Native Ollama can also supply load, prefill and decode durations.
 - **Telemetry.** Local CPU, RAM, NVIDIA utilization, VRAM and power describe the machine running InferBench. A separate optional Prometheus URL samples selected vLLM queue, prefix-cache and KV-cache metrics. These can include unrelated traffic. Missing sensors and short runs may yield no samples.
 - **Privacy.** SQLite data lives in `runs/studio.sqlite3` and uploaded tokenizers in `runs/tokenizers`. Base URLs and model IDs are included in local reports. Bearer key fields stay in memory. Prompt text, stop strings, provider options and responses are excluded by default. Advanced text saving includes them in JSON and HTML exports. Avoid secrets in URLs, prompts and custom JSON. HTTP transmits data unencrypted. Use a trusted HTTPS endpoint for sensitive requests.
 
@@ -312,7 +318,7 @@ Open `runs/smoke.html` directly. For a full sweep, review `examples/chat.toml` i
 
 ## Open earlier reports
 
-Studio renders both report versions. Double-click a standalone HTML export, open saved JSON from **History → Open JSON**, or convert JSON with `inferbench view report.json --out report.html`. Existing self-contained HTML reports continue to work independently.
+Studio renders original CLI v1 reports, Studio v2 reports and v3 experiments. Double-click a standalone HTML export, open saved JSON from **History → Open JSON**, or convert JSON with `inferbench view report.json --out report.html`. Existing self-contained HTML reports continue to work independently.
 
 For v1 files, each concurrency step retains its own timing window. Overall throughput uses the sum of the measured windows. Reports without latency targets start at 500 ms for first token and 40 ms per output token. Changing these values recalculates goodput for display. JSON export preserves the original data and CLI summaries.
 
@@ -348,7 +354,11 @@ Use one monotonic origin per measured step. Record send, first nonempty visible 
 | Prompt processing, tok/s | Per-request prefill speed from provider timings. [Ollama](https://docs.ollama.com/api/chat) uses prompt tokens less reported cache reads, divided by prompt evaluation seconds. Missing cache counts make the rate approximate. [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) uses `timings.prompt_n` and `prompt_ms` or a reported `prompt_per_second`. No new tokens or zero duration leaves the rate unavailable. |
 | Input / TTFT, tok/s | Full reported input count divided by client-observed TTFT in seconds. Cache reuse, network latency, queueing and initial generation affect this ratio. It stays separate from provider prefill speed. |
 | End-to-end latency, ms | Completion minus send, including trailing protocol events. Keep last-text latency separately so a delayed usage report does not inflate decode time. |
+| Time to last text, ms | `content_latency_ms` spans dispatch to the last visible text event. For plain streamed text, compare this with AIPerf request latency. |
+| Stream tail, ms | `stream_tail_ms` spans the last visible text to completion, including any remaining usage events and the terminal marker or clean EOF. |
+| Tok/s to last text per request | `content_output_tok_per_sec` divides visible tokens by seconds to last text, including first-token latency. Compare with AIPerf end-to-end output token throughput for a plain text request. Aggregate throughput uses a separate observation window. |
 | TPOT, ms/token | Time from first to last text divided by visible output tokens **after the first chunk**. With one token in the first chunk the denominator is output tokens minus one. Require a positive interval and a known, positive denominator. |
+| Estimated TPOT, ms/token | When first chunk size is missing, `estimated_tpot_ms` divides the positive first-to-last text interval by visible output tokens minus one. This matches AIPerf's fallback for ordinary text streams. A bundled first chunk can make the estimate too low. Goodput, target checks and capacity exclude this estimate. |
 | Decode speed, tok/s per request | 1,000 divided by TPOT in milliseconds. Compute each request's rate before taking percentiles. |
 | Output throughput, tok/s | Sum of successful visible output tokens divided by seconds from the earliest measured send to the last terminal outcome. Include drain time and failed attempts in elapsed time. Never sum overlapping request durations. |
 | Request throughput, req/s | Successful completions divided by that same elapsed time. Also report attempts, successes, error rates and failures by cause. |

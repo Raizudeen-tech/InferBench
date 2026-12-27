@@ -495,6 +495,13 @@ h2 .badge {
   position: relative;
   min-width: 0;
 }
+.chart .chart-save {
+  position: absolute;
+  right: 0;
+  top: 0;
+  min-height: 24px;
+  padding: 4px;
+}
 .empty {
   position: absolute;
   inset: 45% 0 auto;
@@ -747,6 +754,7 @@ button.issue-link svg {
   margin-bottom: 16px;
 }
 .advanced-box > .grid,
+.advanced-box > p,
 .advanced-box > h2 {
   margin-inline: 14px;
 }
@@ -968,6 +976,15 @@ td a {
   border-top: 1px solid var(--line);
   padding-top: 21px;
 }
+.experiment-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 96px), 1fr));
+  align-items: end;
+  gap: 10px;
+}
+.experiment-row button { justify-self: start }
+.editor .advanced-box + h2 { margin-top: 22px }
+.editor .tabs { flex-wrap: wrap; row-gap: 0 }
 .wide,
 .check {
   grid-column: 1/-1;

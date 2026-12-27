@@ -3,8 +3,28 @@ import type { Row } from './data'
 const sawReasoning = (row: Row) => row.reasoning_events > 0 || row.reasoning_tokens > 0
 
 export function cause(row: Row) {
+  if (row.phase === 'drop')
+    return [
+      'Arrival dropped',
+      'The client could not dispatch this arrival. Review the queue limit, concurrency and requested rate.',
+    ]
   const status = row.http_status
   const code = row.error || row.status
+  if (code === 'drain_timeout')
+    return [
+      'Drain limit reached',
+      'The outstanding request exceeded the drain period. Increase the limit or set it to zero to allow all in-flight requests to finish.',
+    ]
+  if (code === 'simulated_cancel')
+    return [
+      'Simulated cancellation',
+      'This request was cancelled by the resilience test. The provider may continue generating.',
+    ]
+  if (code === 'invalid_retrieval_response')
+    return [
+      'Invalid retrieval result',
+      'Check the selected protocol and whether the response includes embeddings or ranked results.',
+    ]
   if (row.status === 'cancelled')
     return ['Request cancelled', 'The run was stopped while this request was in progress.']
   if (code === 'length_before_text' || (row.status === 'empty' && row.finish_reason === 'length')) {
@@ -106,10 +126,12 @@ export function summarizeIssues(rows: Row[]) {
   const groups = new Map<string, { key: string; row: Row; count: number }>()
   let failed = 0,
     cancelled = 0,
-    other = 0
+    other = 0,
+    dropped = 0
   for (const row of rows) {
     if (row.status === 'ok') continue
-    if (row.status === 'cancelled') cancelled++
+    if (row.phase === 'drop') dropped++
+    else if (row.status === 'cancelled') cancelled++
     else if (row.phase === 'measure') failed++
     else other++
     const key = issueKey(row)
@@ -125,6 +147,7 @@ export function summarizeIssues(rows: Row[]) {
   const headline = [
     failed && failed + ' measured ' + (failed === 1 ? 'request' : 'requests') + ' failed',
     cancelled && cancelled + ' cancelled',
+    dropped && dropped + ' dropped',
     other && other + ' failed ' + (other === 1 ? 'attempt' : 'attempts') + ' outside measurement',
   ]
     .filter(Boolean)
