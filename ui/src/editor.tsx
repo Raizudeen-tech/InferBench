@@ -257,7 +257,7 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
         value={String(p[name] ?? '')}
         placeholder={placeholder}
         onChange={(e) =>
-          change({ [name]: e.target.value, ...(name === 'base_url' ? { key: '', model: '' } : {}) })
+          change({ [name]: e.target.value, ...(name === 'base_url' ? { key: '' } : {}) })
         }
       />
     </Field>
@@ -516,7 +516,7 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
                 {text(
                   'base_url',
                   'Endpoint URL',
-                  'Full HTTP or HTTPS base URL, e.g. http://127.0.0.1:11434 or https://api.example.com/v1.',
+                  'Use the API base URL, e.g. https://api.example.com/v1. Editing it clears the key. Check the model ID before starting.',
                 )}
                 <div>
                   <Field

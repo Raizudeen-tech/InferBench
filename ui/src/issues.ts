@@ -75,7 +75,7 @@ export function cause(row: Row) {
   if (code === 'reasoning_without_text' || (row.status === 'empty' && sawReasoning(row)))
     return [
       'Reasoning received without a visible answer',
-      'Try a lower reasoning effort in Model → Advanced generation if supported. Check that the gateway forwards the final answer.',
+      'Try a lower reasoning effort in Model → Advanced → Streaming & sampling parameters if supported. Check that the gateway forwards the final answer.',
     ]
   if (code === 'no_text' && row.finish_reason === 'stop')
     return [

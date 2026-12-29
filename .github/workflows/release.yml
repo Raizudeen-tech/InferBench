@@ -92,6 +92,8 @@ jobs:
           test "$status" = 401
           password=$(docker logs studio | awk '/Container login:/ {print $NF}')
           test -n "$password"
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -u inferbench:wrong "$url/")" = 401
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -u "inferbench:$password" -H 'Origin: https://example.org' "$url/api/bootstrap")" = 403
           curl -fsS -u "inferbench:$password" "$url/" | grep -q 'app.js'
           curl -fsS -u "inferbench:$password" "$url/api/bootstrap" | jq -e --arg v "$version" '.version == $v'
           cd target/packages
@@ -126,4 +128,8 @@ jobs:
           cd packages
           test "$(ls -1 *.sha256 | wc -l)" = 5
           sha256sum --check *.sha256
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists. Leaving its published files untouched."
+            exit 0
+          fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes ./*

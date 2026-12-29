@@ -5,6 +5,7 @@
 !src/
 !src/**
 !ui/
+ui/**
 !ui/package.json
 !ui/pnpm-lock.yaml
 !ui/pnpm-workspace.yaml

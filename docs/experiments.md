@@ -41,7 +41,7 @@ inferbench experiment --config local/capacity.json --dry-run
 
 The preview reserves up to 400 measured requests and 20 warm-ups across four levels and five trials. This is an upper bound even if early stopping skips work. At 20 requests a single failure is 5%, above the example's 1% limit. Use larger samples for tail latency and low error thresholds. Check whether the model supports log probabilities. A matching local tokenizer can help measure visible tokens if the server lacks counts.
 
-To use Studio, select the server and workload, enter concurrency levels under **Load & limits**, then choose trials, seed and search in **Experiment builder**. Review the destination, attempts, token estimate and optional controls before starting. The **Capacity explorer** shows measured levels, pass criteria, trial counts, intervals and trade-offs.
+In Studio, enter concurrency levels in **Workload**, then choose trials, seed and search under **Limits → Advanced → Experiment builder & datasets**. Review the destination, attempts, token estimate and optional controls before starting. The **Experiment** tab shows measured levels, pass criteria, trial counts, intervals and trade-offs.
 
 For a user-operated CLI run, replace the placeholder values, preview again, and run only after approving the workload and destinations. The following command sends traffic.
 
@@ -54,6 +54,7 @@ Use `--api-key-env NAME` for authentication. Never place credentials in a plan. 
 ## How to interpret search results
 
 - **Grid** crosses input lengths and concurrency levels. **Paired** zips equal-length lists.
+- **Auto capacity** uses consecutive levels from 1 to a ceiling of up to 64. It doubles the concurrency after each pass, then bisects the remaining range on a miss. It requires a positive duration, output cap, warm-up and independent confirmation. Preview includes the longest possible search path.
 - **Adaptive** starts at the lowest level and uses binary search. It assumes higher concurrency is harder to sustain. Use a grid when performance is nonmonotonic.
 - **Confirmation trials** apply to adaptive and Bayesian searches. Set `experiment.hold_trials` from 1 to 100 to reserve a separate group at the highest passing level for each input length. Every confirmation trial runs in full, including its own warm-up. When confirmation is enabled, an incomplete or failed confirmation leaves capacity unconfirmed. The search results remain available. Zero disables confirmation.
 - **Bayesian** uses a Gaussian process on log concurrency to select the next approved level by upper confidence bound. It scores qualifying levels by mean goodput and other levels at zero. Set `search_budget` to cap distinct levels per input length. Zero tries all levels. The budget affects the preview, including tokens, warm-ups and retries.

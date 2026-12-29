@@ -639,9 +639,14 @@ export function capacityAdvice(r: Run) {
     return 'Confirmed ' + level + ' concurrent ' + (level === 1 ? 'request' : 'requests') +
       ' for this workload.' + boundary + ' Validate with representative traffic before sizing production.'
   }
+  if (hold) {
+    const next = hold.trials?.some((t: Row) => t.unknown > 0)
+      ? 'Check per-chunk token counts and allow multi-token replies.'
+      : 'Repeat at a lower maximum and inspect the confirmation trial in Experiment.'
+    return 'Confirmation failed at concurrency ' + hold.concurrency + '. ' + next
+  }
   if (trials.some(t => t.unknown > 0))
     return 'No confirmed capacity. Missing token timings. Use streaming with per-chunk counts, logprobs or a matching tokenizer and allow multi-token replies.'
-  if (hold) return 'Confirmation failed. Repeat at a lower maximum and inspect the confirmation trial in Experiment.'
   if (trials.some(t => t.error_pct > 0))
     return 'No confirmed capacity. Inspect failed requests and verify one Quick chat before increasing load.'
   return 'No confirmed capacity. Inspect first-token and per-token latency at concurrency 1 against your targets.'

@@ -239,6 +239,11 @@ test('Studio experiments and v3 reports', { timeout: 90000 }, async (t) => {
     assert.deepEqual(result.experiment.groups.map(g => g.concurrency), [1,2,4,3,3])
     assert.equal(result.experiment.capacity[0].concurrency, 3)
     assert.match(capacityAdvice(result), /Confirmed 3 concurrent/)
+    const rejected = structuredClone(result)
+    rejected.experiment.capacity[0].concurrency = null
+    rejected.experiment.groups.at(-1).qualified = false
+    rejected.experiment.groups[2].trials[0].unknown = 1
+    assert.match(capacityAdvice(rejected), /Confirmation failed at concurrency 3/)
     const opaque = await run({...spec, model:'opaque'})
     assert.equal(opaque.experiment.groups.length, 1)
     assert.match(capacityAdvice(opaque), /Missing token timings/)

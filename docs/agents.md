@@ -22,6 +22,14 @@ For a test using an approved profile, try “Use the lab profile and run the cap
 
 ### Approve workloads
 
+**Auto capacity** uses the `automatic` recipe. Its full default preview allows up to 147 attempts, 8 concurrent requests and 150,528 tokens at the 512-token output cap. The smaller example profile below and Studio's default profile form require a smaller run. Preview this request with your approved profile and served model ID. It caps concurrency at four and reserves up to 55 attempts including warm-ups and confirmation.
+
+```json
+{"target":{"profile":"lab"},"model":"MODEL","recipe":"automatic","settings":{"levels":[1,2,3,4],"requests":10}}
+```
+
+Send the JSON to `preview_benchmark` or pipe it to `inferbench agent preview-benchmark --json --input -`. If a compatible chat server rejects logprobs, set `settings.logprobs` to false and use per-chunk usage or a matching tokenizer. Missing per-token measurements leave capacity unconfirmed.
+
 Without a profile, an agent can list models and run a single unauthenticated Quick chat request against a standard loopback route. Agent smoke tests use 512 input tokens, no visible length instruction and a 5,120-token completion limit including reasoning. Agent runs require a numeric cap to enforce profile budgets. Set `settings.max_output` to change the cap within approved limits. There are no warm-ups or retries. Specify `Ollama` for port 11434 or use the OpenAI-compatible default at `http://127.0.0.1:8000/v1`.
 
 Larger workloads, custom routes, credentials, and remote targets require a user-approved profile in `~/.inferbench/profiles.toml`. When an agent is asked to run a benchmark, it can ask for missing endpoint, model, workload and authentication details, propose limits, create the approved profile on the user's behalf and continue the benchmark. The user can also edit the file directly. Use `inferbench agent list-profiles --json` to see the exact path. The optional `INFERBENCH_HOME` must be an absolute path shared by all clients that should see the same runs. Use a private, trusted directory outside checkouts. Profile limits govern agent calls, and do not restrict a user or shell with direct access to the machine.

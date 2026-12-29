@@ -54,7 +54,7 @@ Choose **Auto capacity** after checking connectivity. Set **Maximum concurrency*
 - The default test starts at one concurrent request, doubles up to eight, then tests intermediate levels after a miss. It assumes higher loads are harder to serve. Use a fixed grid to check irregular performance.
 - Each level gets one warm-up and 20 measured requests. At least 95% must meet **both** the 2,000 ms first-token and 50 ms per-token limits. Errors must be at most 1%, so one error in 20 fails that level. These are editable example targets.
 - The highest passing level must pass again in a separate trial. By default, dispatch stops after 600 seconds or three failures across the run. A stopped run or failed confirmation leaves capacity unconfirmed. A confirmed ceiling says nothing about higher loads.
-- Auto capacity requests token logprobs on supported chat protocols by default. If your provider rejects them, disable the option and use per-chunk usage or upload the matching tokenizer under **Workload → Advanced**. Missing first-chunk counts and single-chunk replies can leave per-token timing unavailable.
+- Auto capacity requests token logprobs on supported chat protocols by default. If your provider rejects them, turn off **Request token logprobs** in **Limits** and use per-chunk usage or upload the matching tokenizer under **Workload → Advanced**. Missing first-chunk counts and single-chunk replies can leave per-token timing unavailable.
 
 Look for **Capacity** above the report tabs. Open **Experiment** to see the evidence. Concurrency counts in-flight requests. To estimate production capacity, repeat with representative input sizes, reply lengths and traffic from a machine near the deployment. Small samples give rough tail estimates.
 
