@@ -93,8 +93,10 @@ async fn bootstrap(State(s): App) -> Api {
         .filter_map(|entry| entry.file_name().into_string().ok())
         .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
         .collect();
+    let mut recipes = engine::recipes();
+    recipes["quality"] = json!({"name":"Quality evaluation","description":"Score one response for each labeled JSONL record.","settings":{"levels":[1],"requests":1,"lengths":[1],"mode":"unique","dataset":{"quality":true,"jsonl":""}}});
     Ok(Json(
-        json!({"defaults":s.defaults,"recipes":engine::recipes(),"history":history,"presets":presets,"tokenizers":tokenizers,"version":env!("CARGO_PKG_VERSION")}),
+        json!({"defaults":s.defaults,"recipes":recipes,"history":history,"presets":presets,"tokenizers":tokenizers,"version":env!("CARGO_PKG_VERSION")}),
     ))
 }
 async fn report(State(s): App, Path(id): Path<u64>) -> Api {

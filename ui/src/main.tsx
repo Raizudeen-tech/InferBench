@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useState, useRef } from 'react'
+import { useEffect, useState, useRef } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Activity,
@@ -7,6 +7,8 @@ import {
   Bot,
   GitCompareArrows,
   LayoutDashboard,
+  MessageSquare,
+  ClipboardCheck,
   Menu,
   Moon,
   Network,
@@ -27,7 +29,6 @@ import {
 import {
   active,
   applyRecipe,
-  dashboardSample,
   dashboardView,
   comparisonWarnings,
   api,
@@ -115,20 +116,6 @@ function MiniTicks({ ok, total }: { ok: number | null; total: number | null }) {
       ))}
     </span>
   )
-}
-
-// This fixture is only rendered in an empty workspace. Never persist it or send it to an endpoint.
-function PreviewReport({
-  defaults,
-  notify,
-  actions,
-}: {
-  defaults: Plan
-  actions: ReactNode
-  notify: (message: string) => void
-}) {
-  const [example] = useState(() => dashboardSample(defaults))
-  return <Results actions={actions} run={example} offline={false} notify={notify} />
 }
 
 function Comparison({ saved, notify }: { saved: Meta[]; notify: (s: string) => void }) {
@@ -768,31 +755,33 @@ function App() {
 
           {!snapshot &&
             page !== editor &&
-            (page !== dashboard || (!run && !starting && !!allRuns.length)) && (
+            (page !== dashboard || (!run && !starting)) && (
               <div className="runbar">
-                <h1 className="page-heading">{page}</h1>
+                <h1 className="page-heading">
+                  {page === dashboard && !allRuns.length ? 'Benchmark a deployed model' : page}
+                </h1>
                 {actions}
               </div>
             )}
           {page === editor && <h1 className="page-heading">{editor}</h1>}
           {page === dashboard && !run && !starting && boot && !allRuns.length && (
-            <>
-              <section className="card pad setup-top">
-                <div>
-                  <h2>Benchmark a deployed model</h2>
-                  <p>Enter an API endpoint, choose a model and review the limits before sending traffic.</p>
-                </div>
-                <div className="flex">
-                  <button className="primary" onClick={() => config(applyRecipe(boot.defaults, boot.recipes.smoke))}>
-                    Quick chat · 1 request <ArrowRight size={14} />
+            <section aria-label="Start a benchmark">
+              <p>Choose a workload or open a JSON report to see results. Review your limits before sending traffic.</p>
+              <div className="first-run">
+                {([
+                  ['smoke', MessageSquare, 'Check your endpoint and measure the first reply with one request.'],
+                  ['quality', ClipboardCheck, 'Score replies against the reference answers in your JSONL file.'],
+                  ['automatic', Activity, 'Find the highest concurrency that meets your latency and error targets.'],
+                ] as const).map(([id, Icon, description]) => (
+                  <button type="button" className="card pad" key={id}
+                    onClick={() => config(applyRecipe(boot.defaults, boot.recipes[id]))}>
+                    <Icon size={24} />
+                    <strong>{boot.recipes[id].name} <ArrowRight size={16} /></strong>
+                    <span>{description}</span>
                   </button>
-                  <button onClick={() => config(applyRecipe(boot.defaults, boot.recipes.automatic))}>
-                    Auto capacity
-                  </button>
-                </div>
-              </section>
-              <PreviewReport actions={actions} defaults={boot.defaults} notify={notify} />
-            </>
+                ))}
+              </div>
+            </section>
           )}
 
           {page === dashboard && starting && !selected && (

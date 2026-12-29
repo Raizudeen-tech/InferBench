@@ -6,14 +6,25 @@ Benchmark an LLM you already serve. Check how long the first visible token takes
 
 ## Start the dashboard
 
-Choose a compiled archive from the [release assets](https://github.com/Raizudeen-tech/InferBench/releases/latest). No Rust, Node.js, pnpm or Python installation is needed. You can explore the sample report without a model.
+Choose a compiled package from the [release assets](https://github.com/Raizudeen-tech/InferBench/releases/latest). No Rust, Node.js, pnpm or Python installation is needed. Studio starts empty. Results appear when you run a benchmark or open your own report.
 
-| Computer | Download for v0.3.1 | After extracting |
+| Computer | Download for v0.4.0 | How to start |
 | --- | --- | --- |
-| Windows x64 | [Windows ZIP](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.3.1/inferbench-0.3.1-windows-x64.zip) | Choose **Extract All**, then double-click **Start-InferBench.cmd** next to the executable. |
-| Mac with Apple silicon | [macOS arm64](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.3.1/inferbench-0.3.1-macos-arm64.tar.gz) | In the extracted folder run `./inferbench serve`. |
-| Mac with Intel processor | [macOS x64](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.3.1/inferbench-0.3.1-macos-x64.tar.gz) | In the extracted folder run `./inferbench serve`. |
-| Linux x64 | [Linux x64](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.3.1/inferbench-0.3.1-linux-x64.tar.gz) | In the extracted folder run `./inferbench serve`. |
+| Windows x64 | [Windows installer](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.4.0/inferbench-0.4.0-windows-x64-setup.exe) | Run setup and open **InferBench** from the Start menu. |
+| Windows x64 portable | [Windows ZIP](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.4.0/inferbench-0.4.0-windows-x64.zip) | Choose **Extract All**, then double-click **Start-InferBench.cmd** next to the executable. |
+| Mac with Apple silicon | [macOS arm64](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.4.0/inferbench-0.4.0-macos-arm64.tar.gz) | In the extracted folder run `./inferbench serve`. |
+| Mac with Intel processor | [macOS x64](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.4.0/inferbench-0.4.0-macos-x64.tar.gz) | In the extracted folder run `./inferbench serve`. |
+| Ubuntu 24.04 or newer, Debian 13+ (x64) | [Debian package](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.4.0/inferbench-0.4.0-linux-x64.deb) | Run `sudo apt install ./inferbench-0.4.0-linux-x64.deb` then `inferbench serve`. |
+| Fedora x64 | [RPM package](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.4.0/inferbench-0.4.0-linux-x64.rpm) | Run `sudo dnf install ./inferbench-0.4.0-linux-x64.rpm` then `inferbench serve`. |
+| Linux x64 portable | [Linux x64](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.4.0/inferbench-0.4.0-linux-x64.tar.gz) | In the extracted folder run `./inferbench serve`. |
+
+**Homebrew** users on Apple silicon, Intel Macs and Linux x64 can use the project tap. The [formula](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.4.0/inferbench.rb) installs the compiled binary.
+
+```sh
+brew tap raizudeen-tech/inferbench https://github.com/Raizudeen-tech/InferBench.git
+brew install raizudeen-tech/inferbench/inferbench
+inferbench serve
+```
 
 The Windows launcher picks a free port and opens Studio. If you downloaded the whole repository on Windows x64, extract it and double-click the same launcher in the root. It verifies the bundled ZIP and refreshes the cached executable automatically.
 
@@ -21,7 +32,7 @@ For a manual start, run `.\inferbench.exe serve` on Windows or `./inferbench ser
 
 ## Run your first benchmark
 
-1. Choose **Quick chat** on the empty dashboard or **New benchmark** in an existing workspace. The sample charts use simulated data.
+1. Choose **Quick chat** on the empty dashboard or **New benchmark** in an existing workspace.
 2. In **Model**, select the protocol and enter your deployed API base URL. Enter the key here if required. Click **List models** or type the exact model ID. **Find local servers** checks only common loopback ports when you click it.
 3. In **Workload**, select **Quick chat** for a single request. Under **Limits**, check the output cap, context window and timeout. For paid endpoints, add rates under **Advanced → Pricing profile** before using a spend limit.
 4. Choose **Preview & Review**. Check the destination, model, maximum attempts and potential token use. The preview runs locally. **Start benchmark** sends the requests to your endpoint.
@@ -58,6 +69,12 @@ Choose **Auto capacity** after checking connectivity. Set **Maximum concurrency*
 
 Look for **Capacity** above the report tabs. Open **Experiment** to see the evidence. Concurrency counts in-flight requests. To estimate production capacity, repeat with representative input sizes, reply lengths and traffic from a machine near the deployment. Small samples give rough tail estimates.
 
+## Check answer quality
+
+Choose **Quality evaluation** on the dashboard or under **New benchmark → Workload**. Import or paste your own JSONL with one question per line. Supply a `prompt` or `messages` and an `expected` answer. Choose exact text, case-insensitive containment, JSON, MMLU or AIME grading. Review the request count and output cap before starting.
+
+Studio scores the visible replies locally. **Answer accuracy** includes request errors and unparsed answers as misses. Check **Experiment** for the grading breakdown and **Requests** for individual results. See the [dataset and worker guide](docs/evaluation.md) for the file format, CLI accuracy checks and distributed runs.
+
 ## Open earlier reports
 
 Use **History & Compare** to revisit runs. Studio stores history in `runs/studio.sqlite3` relative to its working directory. After upgrading, run `inferbench serve --data-dir PATH` with the folder containing the previous database. The Windows launcher starts in its own folder.
@@ -66,16 +83,16 @@ Use **Export → Offline HTML** to share an interactive report, **JSON** to reop
 
 ## Run with Docker
 
-Download the [Linux x64 Docker image archive](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.3.1/inferbench-0.3.1-docker-linux-x64.tar.gz). With Docker running, use these commands from the download directory.
+Download the [Linux x64 Docker image archive](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.4.0/inferbench-0.4.0-docker-linux-x64.tar.gz). With Docker running, use these commands from the download directory.
 
 ```sh
-docker load -i inferbench-0.3.1-docker-linux-x64.tar.gz
-docker run --rm -p 127.0.0.1:8080:8080 -v inferbench-history:/history inferbench:0.3.1
+docker load -i inferbench-0.4.0-docker-linux-x64.tar.gz
+docker run --rm -p 127.0.0.1:8080:8080 -v inferbench-history:/history inferbench:0.4.0
 ```
 
 Open [Studio](http://127.0.0.1:8080/) and sign in as `inferbench` with the random password printed at startup. Each restart creates a new password. Keep the logs private and publish only to loopback. The named volume keeps history between runs.
 
-Inside Docker, localhost points to the container. Use a reachable service address for your model. On Docker Desktop, try `host.docker.internal` for a server on the host. For local discovery, agent setup or Gateway on your own machine, use the native package. Developers can build the image from the checkout with `docker build -t inferbench:0.3.1 .`.
+Inside Docker, localhost points to the container. Use a reachable service address for your model. On Docker Desktop, try `host.docker.internal` for a server on the host. For local discovery, agent setup or Gateway on your own machine, use the native package. Developers can build the image from the checkout with `docker build -t inferbench:0.4.0 .`.
 
 ## Install a package
 
@@ -91,6 +108,7 @@ Run `inferbench agent list-recipes --json` to see the available workloads. The [
 
 ## Advanced usage
 
+- [Run a benchmark across multiple machines](docs/evaluation.md#split-a-run-across-machines)
 - [Experiment builder and capacity criteria](docs/experiments.md) · [Suites](docs/suite.md) · [Trace replay](docs/traces.md) · [Agent sessions](docs/sessions.md)
 - [Troubleshooting](docs/reference.md#understanding-failed-requests) · [Metrics and token accounting](docs/reference.md#measurement-contract) · [Original TOML runner](docs/reference.md#command-line-benchmarks)
 - [Gateway for application traffic](docs/gateway.md) · [Network diagnostics](docs/network.md) · [Media](docs/media.md) · [Plugins](docs/plugins.md)

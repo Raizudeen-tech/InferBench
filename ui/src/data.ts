@@ -28,6 +28,7 @@ export type Experiment = {
   slice_seconds: number
 }
 export type Dataset = {
+  quality: boolean
   jsonl: string
   workflow: string
   shuffle: boolean
@@ -38,6 +39,7 @@ export type Dataset = {
 // An empty editor draft has no mix property. Rust defaults include an empty
 // mix array, and exported replay records have a digest without the input text.
 export function datasetSource(d?: Partial<Dataset>) {
+  if (d?.quality) return 'jsonl'
   if (d?.workflow || (d?.workflow === '' && d.mix === undefined && d.jsonl === undefined))
     return 'workflow'
   if (d?.mix?.length) return 'mix'
@@ -279,6 +281,7 @@ export function applyRecipe(p: Plan, recipe: Recipe): Plan {
 }
 
 export function recipeMatches(p: Plan, recipe: Recipe) {
+  if (recipe.settings.dataset?.quality) return !!p.dataset?.quality
   const expected = applyRecipe(p, recipe)
   return (Object.keys(expected) as (keyof Plan)[]).every(
     (k) => k === 'name' || JSON.stringify(expected[k]) === JSON.stringify(p[k]),
@@ -435,6 +438,8 @@ export function draftIssue(p: Plan): DraftIssue | null {
       )
   }
   const d = p.dataset
+  if (d?.quality && !d.jsonl?.trim())
+    return issue('dataset', 'Add a JSONL file with an expected answer for every question in Workload.')
   if (d && datasetSource(d) !== 'generated') {
     if (
       p.lengths.length !== 1 ||
@@ -1011,131 +1016,6 @@ export async function save(r: Run, format: string) {
     'text/html',
   )
 }
-export function demo(defaults: Plan): Run {
-  const plan = {
-    ...defaults,
-    provider: 'Example',
-    name: 'Concurrency sweep',
-    base_url: '',
-    model: 'Sample model',
-    requests: 24,
-    mode: 'parallel',
-    target_output: 120,
-    monitor: false,
-    max_output: 128,
-    levels: [1, 2, 4, 8, 16, 32],
-    lengths: [2048],
-    prices: { ...defaults.prices, enabled: true, input: 1.2, cached: 0.3, write: 1.2, output: 4 },
-  }
-  const rows: Row[] = []
-  let offset = 0
-  plan.levels.forEach((c, i) => {
-    const tt = [126, 151, 174, 233, 312, 548][i],
-      t = [16, 17, 18, 21, 25, 37][i]
-    for (let j = 0; j < 24; j++) {
-      const ttft = tt * (1 + Math.sin(j * 3.1 + i) / 5),
-        tpot = t * (1 + Math.cos(j / 3) / 12),
-        output = 112 + (j % 12)
-      const start_ms = offset + Math.floor(j / c) * (tt * 1.25 + 134 * t),
-        latency = ttft + tpot * (output - 1) + 10
-      const cached = j === 0 ? 0 : 1536,
-        input = (2048 - cached) * 1.2e-6,
-        read = cached * 0.3e-6,
-        gen = output * 4e-6
-      rows.push({
-        status: 'ok',
-        phase: 'measure',
-        group: i + 1,
-        target: 2048,
-        target_output: plan.target_output,
-        target_met: output >= plan.target_output!,
-        target_delta: output - plan.target_output!,
-        finish_reason: 'stop',
-        output_source: 'provider',
-        cap: 128,
-        index: j + 1,
-        variant: j ? 'Repeat' : 'First use',
-        turn: 1,
-        concurrency: c,
-        start_ms,
-        end_ms: start_ms + latency,
-        ttft,
-        latency,
-        tpot,
-        ttfb: ttft - 12,
-        output_tokens: output,
-        input_tokens: 2048,
-        completion_tokens: output,
-        reasoning_tokens: 0,
-        cached_tokens: cached,
-        cache_write_tokens: 0,
-        longest_gap_ms: tpot * 1.6,
-        cost: {
-          total: input + read + gen,
-          input,
-          cached: read,
-          write: 0,
-          output: gen,
-          reasoning: 0,
-          saved: cached * 0.9e-6,
-        },
-      })
-    }
-    offset = Math.max(...rows.map((r) => r.end_ms))
-  })
-  return {
-    id: 0,
-    plan,
-    state: 'sample',
-    detail: 'Illustrative data',
-    active: 0,
-    elapsed: offset / 1000,
-    rows,
-    samples: [],
-    preview: { measured: rows.length },
-    tokens: 0,
-    spend: 0,
-    hourly: 0,
-  }
-}
-
-// Short simulated run for first launch. Timings are offsets in milliseconds.
-export function dashboardSample(defaults: Plan): Run {
-  const sample = demo(defaults)
-  const starts = [0, 94, 206, 301, 426, 518, 624, 785, 882, 1040, 1115, 1220]
-  const rows: Row[] = starts.map((start_ms, i) => {
-    const source = sample.rows[i]
-    const ttfb = [96, 71, 83, 65, 127, 51, 78, 94, 115, 86, 65, 90][i]
-    const ttft = ttfb + [26, 15, 49, 20, 33, 27, 47, 34, 21, 19, 32, 17][i]
-    const generation = [244, 314, 187, 255, 453, 312, 221, 295, 319, 233, 375, 280][i]
-    const latency = ttft + generation + 18 + (i % 4) * 5
-    return {
-      ...source,
-      start_ms,
-      ttfb,
-      ttft,
-      latency,
-      concurrency: 6,
-      first_byte_ms: start_ms + ttfb,
-      first_ms: start_ms + ttft,
-      last_ms: start_ms + ttft + generation,
-      end_ms: start_ms + latency,
-      tpot: generation / (source.output_tokens - 1),
-      first_chunk_tokens: 1,
-      longest_gap_ms: (generation * 1.6) / (source.output_tokens - 1),
-    }
-  })
-  return {
-    ...sample,
-    rows,
-    plan: { ...sample.plan, name: 'Benchmark overview', levels: [6], requests: rows.length },
-    elapsed: Math.max(...rows.map((row) => row.end_ms)) / 1000,
-    preview: { measured: rows.length },
-    tokens: rows.reduce((sum, row) => sum + row.output_tokens, 0),
-    spend: rows.reduce((sum, row) => sum + row.cost.total, 0),
-  }
-}
-
 const statuses = ['ok', 'timeout', 'rate_limit', 'http_error', 'stream_error', 'empty', 'cancelled']
 const positive = (v: number) => Number.isSafeInteger(v) && v > 0
 const time = (v: number) => Number.isFinite(v) && v >= 0

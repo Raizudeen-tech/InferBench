@@ -17,12 +17,17 @@ use std::{
 
 #[derive(Args)]
 pub struct Experiment {
+    #[command(flatten)]
+    distribution: crate::distributed::Distribution,
     /// JSON object using Studio plan fields. No credentials or server hooks.
     #[arg(long)]
     config: PathBuf,
     /// Replace inline records with a local JSONL file.
     #[arg(long, conflicts_with = "workflow")]
     dataset: Option<PathBuf>,
+    /// Grade each labeled dataset record once, with no wrapping or warm-up.
+    #[arg(long, requires = "dataset")]
+    quality: bool,
     /// Local reply-dependent session graph with optional simulated tools.
     #[arg(long)]
     workflow: Option<PathBuf>,
@@ -75,6 +80,15 @@ pub async fn experiment(args: Experiment) -> Result<()> {
     if let Some(path) = args.dataset {
         p.dataset.jsonl = read(&path, 8_000_000)?;
     }
+    if args.quality {
+        p.dataset.quality = true;
+        p.requests = p
+            .dataset
+            .jsonl
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count();
+    }
     if let Some(path) = args.workflow {
         p.dataset.workflow = read(&path, 1_000_000)?;
     }
@@ -87,8 +101,12 @@ pub async fn experiment(args: Experiment) -> Result<()> {
     } else {
         None
     };
-    let (preview, _) =
+    let shard = args.distribution.partition(&mut p)?;
+    let (mut preview, _) =
         engine::prepare_with_counter(&dir, &mut p, local.as_ref().map(|(_, c)| c.clone()))?;
+    if let Some(meta) = &shard {
+        preview["distributed"] = json!(meta);
+    }
     println!("{preview}");
     if args.dry_run {
         return Ok(());
@@ -111,16 +129,20 @@ pub async fn experiment(args: Experiment) -> Result<()> {
             "Stored tokenizer differs from the pinned file"
         );
     }
+    args.distribution.wait().await?;
     let job = engine::begin(&s, engine::now(), p)?;
     let run = engine::execute(s.clone(), job.clone());
     tokio::pin!(run);
-    let data = tokio::select! {
+    let mut data = tokio::select! {
         data=&mut run=>data,
         _=tokio::signal::ctrl_c()=>{
             let _=engine::control(&s,&json!({"id":job.id,"action":"stop"}));
             run.await
         }
     };
+    if let Some(meta) = shard {
+        data["distributed"] = json!(meta);
+    }
     let raw = serde_json::to_string(&data)?;
     output::save(&out, raw.as_bytes())?;
     if let Some(html) = args.html {
@@ -141,6 +163,9 @@ pub struct Analyze {
     baseline: Option<PathBuf>,
     #[arg(long)]
     min_successes: Option<u64>,
+    /// Require a complete, fully graded run with at least this percentage correct.
+    #[arg(long)]
+    min_accuracy_pct: Option<f64>,
     #[arg(long)]
     max_p95_ms: Option<f64>,
     #[arg(long)]
@@ -150,7 +175,7 @@ pub struct Analyze {
     #[arg(long)]
     min_capacity: Option<u64>,
 }
-fn report(path: &Path) -> Result<Value> {
+pub(crate) fn report(path: &Path) -> Result<Value> {
     let data: Value = serde_json::from_str(&fs::read_to_string(path)?)?;
     ensure!(
         matches!(data["schema_version"].as_u64(), Some(2 | 3))
@@ -168,6 +193,7 @@ pub fn analyze(args: Analyze) -> Result<()> {
     let comparison = baseline.as_ref().map(|old| summary::compare(old, &run));
     println!("{}", json!({"result":result,"comparison":comparison}));
     let thresholds = [
+        args.min_accuracy_pct,
         args.max_p95_ms,
         args.max_error_pct,
         args.max_throughput_loss_pct,
@@ -183,6 +209,7 @@ pub fn analyze(args: Analyze) -> Result<()> {
             .iter()
             .flatten()
             .all(|n| n.is_finite() && *n >= 0.)
+            && args.min_accuracy_pct.is_none_or(|n| n <= 100.)
             && args.max_error_pct.is_none_or(|n| n <= 100.)
             && args.max_throughput_loss_pct.is_none_or(|n| n <= 100.),
         "Use nonnegative thresholds and percentages up to 100"
@@ -196,6 +223,24 @@ pub fn analyze(args: Analyze) -> Result<()> {
         n > 0 && ok >= args.min_successes.unwrap_or_default(),
         "Insufficient samples"
     );
+    if let Some(limit) = args.min_accuracy_pct {
+        let graded = s["grades"]
+            .as_object()
+            .context("Missing grades")?
+            .values()
+            .filter_map(Value::as_u64)
+            .sum::<u64>();
+        ensure!(
+            graded == n && run["preview"]["measured"] == n,
+            "Expected every planned request to be graded"
+        );
+        ensure!(
+            s["graded_accuracy_pct"]
+                .as_f64()
+                .is_some_and(|pct| pct >= limit),
+            "Accuracy below required minimum"
+        );
+    }
     if let Some(limit) = args.max_error_pct {
         ensure!(
             100. * (n - ok) as f64 / n as f64 <= limit,

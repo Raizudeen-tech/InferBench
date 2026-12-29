@@ -370,7 +370,7 @@ export function ExperimentBuilder({
             <Field
               label="One JSON object per line"
               wide
-              hint="Use prompt or messages. Add max_tokens within the run cap, or expected and grading (exact, mmlu, aime) for scoring."
+              hint="Use prompt or messages. Add max_tokens within the run cap, or expected and grading (exact, contains, json, mmlu, aime) for scoring."
             >
               <textarea
                 rows={6}

@@ -157,6 +157,18 @@ test('Studio experiments and v3 reports', { timeout: 90000 }, async (t) => {
     throw Error('Studio did not finish and persist the experiment')
   }
 
+  await t.test('quality preset requires labeled questions and makes no calls on preview', async () => {
+    const { applyRecipe, draftIssue } = await import('../ui/src/data.ts')
+    const { recipes } = await api('bootstrap')
+    const draft = applyRecipe({ ...defaults, ...plan }, recipes.quality)
+    assert.equal(draftIssue(draft).field, 'dataset')
+    await assert.rejects(api('preview', draft), /ordered labeled/)
+    draft.dataset.jsonl = JSON.stringify({ prompt: 'private question', expected: 'A' })
+    assert.equal(draftIssue(draft), null)
+    assert.equal((await api('preview', draft)).attempts, 1)
+    assert.equal(calls.length, 0)
+  })
+
   await t.test(
     'preview covers repeats, retries, warm-ups and paired sweeps before dispatch',
     async () => {

@@ -82,7 +82,9 @@ fn stats(rows: &[&Value], p: &Value) -> Value {
             *grades.entry(grade).or_insert(0usize) += 1;
         }
     }
-    json!({"measured":measured.len(),"successful":ok.len(),"failures":failures,"grades":grades,
+    let graded = grades.values().sum::<usize>();
+    let correct = grades.get("correct").copied().unwrap_or(0);
+    json!({"graded_accuracy_pct":(graded > 0).then(||100. * correct as f64 / graded as f64),"measured":measured.len(),"successful":ok.len(),"failures":failures,"grades":grades,
         "cached_tokens":cached,"cache_read_pct":cached.zip(input).filter(|(_,n)| *n>0).map(|(hits,n)|100.*hits as f64/n as f64),
         "recall_pct":(!recall.is_empty()).then(||100.*recall.iter().filter(|v|**v).count() as f64 / recall.len() as f64),
         "success_pct":(!measured.is_empty()).then(||100.*ok.len() as f64/measured.len() as f64),

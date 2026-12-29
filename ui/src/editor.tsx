@@ -220,7 +220,7 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
     const bad = draftIssue(p)
     if (!bad) return true
     if (advancedFields.has(bad.field)) setAdvanced(true)
-    select(issueStep(bad))
+    select(p.dataset?.quality && bad.field === 'dataset' ? 1 : issueStep(bad))
     flag(bad)
     error('')
     show(null)
@@ -327,12 +327,17 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
   const retrieval = ['Embeddings', 'Rerank'].includes(p.provider)
   const chat = ['OpenAI compatible', 'LM Studio', 'vLLM', 'MLflow'].includes(p.provider)
   const thinking = chat || p.provider === 'Ollama'
+  const quality = p.dataset?.quality
+  const setQuestions = (jsonl: string) => change({
+    dataset: {quality: true, jsonl},
+    requests: Math.max(1, jsonl.split(/\r?\n/).filter(line => line.trim()).length),
+  })
   const replay = datasetSource(p.dataset) !== 'generated'
   const hasKey = !!p.key
   const customReply = p.max_output != null || p.target_output != null
   const automatic = p.experiment?.search === 'automatic'
 
-  const estimatedAttempts = p.dataset?.workflow || automatic
+  const estimatedAttempts = p.dataset?.workflow || automatic || (quality && !p.dataset?.jsonl?.trim())
     ? null
     : ((p.experiment?.trials ?? 1) *
         (p.experiment?.search === 'paired'
@@ -738,7 +743,7 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
 
               {labGroup === 'presets' && (
                 <div className="size-presets">
-                  {['smoke', 'latency', 'capacity', 'automatic', 'cache', 'long_context'].map((id) => {
+                  {['smoke', 'latency', 'capacity', 'automatic', 'cache', 'long_context', 'quality'].map((id) => {
                     const r = boot.recipes[id]
                     const template = applyRecipe(p, r)
                     const attempts =
@@ -749,14 +754,14 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
                       <button
                         key={id}
                         type="button"
-                        disabled={id === 'automatic' && retrieval}
+                        disabled={['automatic', 'quality'].includes(id) && retrieval}
                         aria-pressed={id === 'automatic' ? automatic : recipeMatches(p, r)}
                         title={r.description}
                         onClick={() => change(template)}
                       >
                         <strong>{r.name}</strong>
                         <span>
-                          {id === 'automatic' ? 'Find and confirm a limit' : attempts + (attempts === 1 ? ' req' : ' reqs')}
+                          {id === 'quality' ? 'One per labeled record' : id === 'automatic' ? 'Find and confirm a limit' : attempts + (attempts === 1 ? ' req' : ' reqs')}
                           {id === 'long_context' && ' · 100K'}
                         </span>
                       </button>
@@ -800,7 +805,25 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
               )}
 
               <div className="grid">
-                {replay && (
+                {quality && (
+                  <>
+                    <Field wide label="Labeled questions" hint="Import up to 10,000 questions (8 MB). Each line needs a prompt or messages and an expected answer. Grading defaults to exact.">
+                      <input type="file" accept=".jsonl,.ndjson" onChange={async ev => {
+                        const file = ev.target.files?.[0]
+                        ev.target.value = ''
+                        if (!file) return
+                        if (!file.size || file.size > 8_000_000) return notify('Use a nonempty file up to 8 MB.')
+                        try { setQuestions(await file.text()) }
+                        catch { notify('Could not read this file.') }
+                      }} />
+                    </Field>
+                    <Field wide label="Or paste JSONL" issue={problem('dataset')} hint="Use grading exact, contains, json, mmlu or aime. Reference answers stay local.">
+                      <textarea rows={6} spellCheck={false} value={p.dataset?.jsonl ?? ''} onChange={ev => setQuestions(ev.target.value)} />
+                    </Field>
+                    <div className="note wide">{p.dataset?.jsonl?.trim() ? num(p.requests) : 0} questions · One request per question, in file order. Failed and unparsed replies count as misses.</div>
+                  </>
+                )}
+                {replay && !quality && (
                   <div className="note wide">
                     Input sizes come from the attached dataset.
                     <button
@@ -821,7 +844,7 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
                     p.mode === 'progressive' ? 'Max input tokens' : 'Target input tokens',
                     'Comma-separated token lengths to test (e.g. 512, 2048, 8192).',
                   )}
-                {number(
+                {!quality && number(
                   'requests',
                   p.mode === 'progressive' ? 'Conversations / group' : 'Requests / group',
                   false,
@@ -1183,13 +1206,13 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
                     </div>
                   </details>
 
-                  <details className="advanced-box">
+                  {!quality && <details className="advanced-box">
                     <summary>Experiment builder &amp; datasets</summary>
                     <div style={{ padding: '0 14px 14px' }}>
                       <ExperimentBuilder p={p} change={change} notify={notify}
                         autoCapacity={() => change(applyRecipe(p, boot.recipes.automatic))} />
                     </div>
-                  </details>
+                  </details>}
                 </>
               )}
             </>
@@ -1213,6 +1236,7 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
                   {review.max_steps_per_session} steps · {review.simulated_tools} simulated tools
                 </p>
               )}
+              {quality && <p>Score {num(review.measured)} questions against local references. Inspect individual grades in Requests.</p>}
               {review.dataset_hash && (
                 <p style={{ overflowWrap: 'anywhere' }}>Dataset SHA-256 · {review.dataset_hash}</p>
               )}
@@ -1333,7 +1357,7 @@ export function Editor({ p, set, boot, reload, notify, busy, initial, onStart }:
           <div className="pair">
             <small>Input</small>
             <b>
-              {p.dataset?.workflow
+              {quality ? 'Labeled questions' : p.dataset?.workflow
                 ? 'Agent sessions'
                 : p.dataset?.jsonl
                   ? 'JSONL replay'

@@ -1739,6 +1739,8 @@ export function Results({ run: r, actions, offline, control, reuse, notify }: Re
     requestAnimationFrame(() => log.current?.focus())
   }
 
+  const graded = r.rows.filter(row => row.phase === 'measure' && row.grade)
+  const correct = graded.filter(row => row.grade === 'correct').length
   const tabs = [
     'Performance',
     'Tokens & cost',
@@ -1769,35 +1771,29 @@ export function Results({ run: r, actions, offline, control, reuse, notify }: Re
         <div className="identity">
           <div className="identity-top">
             <h2>{p.name}</h2>
-            <span className={'badge ' + r.state}>{r.id === 0 ? 'Sample data' : r.state}</span>
+            <span className={'badge ' + r.state}>{r.state}</span>
           </div>
-          {r.id === 0 ? (
-            <span className="sample-caption">
-              Explore {n} simulated requests or start a benchmark with your model.
-            </span>
-          ) : (
-            <div className="identity-meta">
-              <span className="model-id">{p.model}</span>
-              <span className="sep">·</span>
-              {r.legacy ? (
-                <span>{r.detail}</span>
-              ) : (
-                <>
-                  <span>{modes[p.mode]}</span>
-                  <span className="sep">·</span>
-                  <span>{r.id ? date(r.id) : 'Simulated preview'}</span>
-                </>
-              )}
-              {n > 0 && (
-                <>
-                  <span className="sep">·</span>
-                  <span>
-                    {num(n, 0)} {n === 1 ? 'request' : 'requests'}
-                  </span>
-                </>
-              )}
-            </div>
-          )}
+          <div className="identity-meta">
+            <span className="model-id">{p.model}</span>
+            <span className="sep">·</span>
+            {r.legacy ? (
+              <span>{r.detail}</span>
+            ) : (
+              <>
+                <span>{modes[p.mode]}</span>
+                <span className="sep">·</span>
+                <span>{r.id ? date(r.id) : 'Date unavailable'}</span>
+              </>
+            )}
+            {n > 0 && (
+              <>
+                <span className="sep">·</span>
+                <span>
+                  {num(n, 0)} {n === 1 ? 'request' : 'requests'}
+                </span>
+              </>
+            )}
+          </div>
         </div>
         <div className="flex">
           {inProgress && (
@@ -1872,6 +1868,16 @@ export function Results({ run: r, actions, offline, control, reuse, notify }: Re
             </button>
           </section>
         </details>
+      )}
+
+      {graded.length > 0 && (
+        <section className="card pad setup-top">
+          <div>
+            <h2>Answer accuracy · {pct(100 * correct / graded.length)}</h2>
+            <p>{correct} of {graded.length} graded responses correct · {graded.filter(row => row.grade === 'incorrect').length} incorrect · {graded.filter(row => row.grade === 'unparsed').length} unparsed · {graded.filter(row => row.grade === 'error').length} errors</p>
+          </div>
+          <button onClick={() => set('Experiment')}>View grading breakdown</button>
+        </section>
       )}
 
       {!r.legacy && r.id !== 0 && r.state !== 'completed' && (

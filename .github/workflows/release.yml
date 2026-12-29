@@ -49,7 +49,7 @@ jobs:
         run: |
           $exe = if ($IsWindows) { 'inferbench.exe' } else { 'inferbench' }
           $env:INFERBENCH_BIN = (Resolve-Path "target/release/$exe").Path
-          node --test tests/metrics.test.js tests/runner.test.js tests/studio.test.js tests/issues.test.js tests/agent.test.js tests/commands.test.js tests/experiments.test.js tests/protocols.test.js tests/sessions.test.js tests/suite.test.js tests/guides.test.js tests/gateway.test.js
+          node --test tests/metrics.test.js tests/runner.test.js tests/studio.test.js tests/issues.test.js tests/agent.test.js tests/commands.test.js tests/experiments.test.js tests/protocols.test.js tests/sessions.test.js tests/suite.test.js tests/guides.test.js tests/gateway.test.js tests/workers.test.js
       - name: Test optional integrations offline
         if: runner.os == 'Linux'
         run: |
@@ -71,11 +71,36 @@ jobs:
             & ./Start-InferBench.cmd --check
             if ($LASTEXITCODE) { throw 'Checkout launcher failed' }
             & $installer.FullName -BinDir $dest
+            & ./scripts/windows-package.ps1 -Stage $installer.DirectoryName
           } else {
             tar -xzf $archive -C $unpacked
             $installer = Get-ChildItem $unpacked -Recurse -Filter install.sh
             sh $installer.FullName $dest
           }
+      - name: Verify Homebrew installation with the local archive
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          set -euo pipefail
+          version=$(target/release/inferbench --version | awk '{print $2}')
+          arch=$(uname -m)
+          if [[ $arch == x86_64 ]]; then arch=x64; fi
+          cd target/packages
+          node ../../scripts/homebrew.cjs "$version" "macos-$arch"
+          brew tap-new local/inferbench --no-git
+          mkdir -p "$(brew --repository local/inferbench)/Formula"
+          cp inferbench.rb "$(brew --repository local/inferbench)/Formula/"
+          brew install --build-from-source local/inferbench/inferbench
+          brew test local/inferbench/inferbench
+          INFERBENCH_HOME="$RUNNER_TEMP/brew-tests" inferbench doctor
+      - name: Build and check Debian and RPM packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y rpm cpio
+          bash scripts/linux-packages.sh
       - name: Build and smoke-test the Docker distribution
         if: runner.os == 'Linux'
         run: |
@@ -104,6 +129,9 @@ jobs:
         with:
           name: inferbench-${{ matrix.runner }}
           path: |
+            target/packages/*.exe
+            target/packages/*.rpm
+            target/packages/*.deb
             target/packages/*.zip
             target/packages/*.tar.gz
             target/packages/*.sha256
@@ -116,6 +144,7 @@ jobs:
       contents: write
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v6
       - uses: actions/download-artifact@v8
         with:
           pattern: inferbench-*
@@ -126,7 +155,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd packages
-          test "$(ls -1 *.sha256 | wc -l)" = 5
+          test "$(ls -1 *.sha256 | wc -l)" = 8
+          node ../scripts/homebrew.cjs "${GITHUB_REF_NAME#v}"
+          ruby -c inferbench.rb
+          sha256sum inferbench.rb > inferbench.rb.sha256
           sha256sum --check *.sha256
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release already exists. Leaving its published files untouched."

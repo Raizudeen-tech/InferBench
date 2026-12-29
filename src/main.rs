@@ -1,5 +1,6 @@
 mod agent;
 mod commands;
+mod distributed;
 mod config;
 mod dataset;
 mod engine;
@@ -43,6 +44,8 @@ enum Command {
     Doctor,
     /// Validate or run a Studio experiment from local JSON. Use --dry-run to inspect the maximum work.
     Experiment(commands::Experiment),
+    /// Pool complete, distinct worker reports without combining independent clocks.
+    Collect(distributed::Collect),
     /// Preview or execute named scenarios and paired or Cartesian sweep axes.
     Suite(suite::Args),
     /// Time one direct, unauthenticated HEAD request including DNS, TCP and TLS.
@@ -134,6 +137,7 @@ async fn main() -> Result<()> {
         Command::Gateway(args) => gateway::run(args).await?,
         Command::Doctor => agent::cli("doctor", "{}").await,
         Command::Experiment(args) => commands::experiment(args).await?,
+        Command::Collect(args) => distributed::collect(args)?,
         Command::Suite(args) => suite::run(args).await?,
         Command::NetworkProbe(args) => network::probe::run(args).await?,
         Command::Analyze(args) => commands::analyze(args)?,

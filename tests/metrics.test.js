@@ -141,9 +141,10 @@ test("old v1 files without targets keep their original JSON after display edits"
   assert.equal(reportJson(run), raw);
 });
 
-test("Studio sample round-trips as v2 and all attempts are accounted for", async () => {
-  const { imported, reportJson, demo, groups, bestGroup } = await studio;
-  const sample = demo({ prices: {}, ttft: 500, tpot: 40 });
+test("Studio round-trips v2 and all attempts are accounted for", async () => {
+  const { imported, reportJson, groups, bestGroup } = await studio;
+  const sample = { schema_version: 2, samples: [], plan: { prices: {}, ttft: 500, tpot: 50, levels: [1,2] },
+    rows: [1,2].map(group => ({...request, group, phase: 'measure', concurrency: group, ttft: 100, tpot: 40})) };
   const run = imported(JSON.parse(reportJson(sample)), {});
   assert.deepEqual(run.rows, sample.rows);
   const levels = groups(run.rows, run.plan);
@@ -172,21 +173,11 @@ test("cumulative costs stop at missing usage and preserve legitimate zeroes", as
   assert.deepEqual(cumulativeCost([cost(null), cost(1)]), [null, null]);
 });
 
-test("first-launch sample has consistent timing phases and totals", async () => {
-  const { dashboardSample, stats } = await studio;
-  const run = dashboardSample({ prices: {}, ttft: 500, tpot: 40 });
-  assert.equal(run.state, "sample");
-  assert.equal(run.id, 0);
-  assert.equal(run.preview.measured, run.rows.length);
-  const summary = stats(run.rows, run.plan);
-  assert.equal(summary.ok.length, run.rows.length);
-  assert.equal(summary.out, run.tokens);
-  for (const r of run.rows) {
-    assert.equal(r.first_byte_ms - r.start_ms, r.ttfb);
-    assert.equal(r.first_ms - r.start_ms, r.ttft);
-    assert.ok(r.first_byte_ms <= r.first_ms && r.first_ms <= r.last_ms && r.last_ms <= r.end_ms);
-    assert.equal(r.end_ms - r.start_ms, r.latency);
-  }
+test("empty Studio has no generated benchmark or preview results", async () => {
+  const data = await studio;
+  assert.equal(data.dashboardSample, undefined);
+  assert.equal(data.demo, undefined);
+  assert.deepEqual(data.dashboardView(null, null, null), {run:null, starting:false, monitoring:false});
 });
 
 test("Dashboard follows the accepted benchmark through live updates and completion", async () => {

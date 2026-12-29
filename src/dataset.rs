@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 #[serde(default, deny_unknown_fields)]
 pub struct WorkloadSpec {
     pub jsonl: String,
+    pub quality: bool,
     pub workflow: String,
     #[serde(skip)]
     pub flow: Option<crate::sessions::Flow>,
@@ -93,6 +94,16 @@ fn valid_content(m: &Value, p: &Plan) -> bool {
 }
 fn parse(mut v: Value, p: &Plan) -> Result<Record> {
     let obj = v.as_object_mut().context("Expected an object")?;
+    if p.dataset.quality {
+        ensure!(
+            obj.get("grading").is_none_or(Value::is_string),
+            "Expected a grading method name"
+        );
+        ensure!(
+            !(obj.contains_key("expected") && obj.contains_key("answer")),
+            "Choose one reference field"
+        );
+    }
     let mut expected = answer(&obj.remove("expected").unwrap_or_default());
     let mut grading = obj
         .remove("grading")
@@ -164,10 +175,30 @@ fn parse(mut v: Value, p: &Plan) -> Result<Record> {
         "Invalid message history"
     );
     ensure!(
-        matches!(grading.as_str(), "exact" | "mmlu" | "aime")
-            && expected.as_ref().is_none_or(|v| !v.trim().is_empty()),
+        matches!(
+            grading.as_str(),
+            "exact" | "contains" | "json" | "mmlu" | "aime"
+        ) && expected.as_ref().is_none_or(|v| !v.trim().is_empty()),
         "Invalid grading or expected answer"
     );
+    if p.dataset.quality {
+        let reference = expected
+            .as_deref()
+            .context("Missing expected answer")?
+            .trim();
+        ensure!(
+            match grading.as_str() {
+                "mmlu" => matches!(
+                    reference.to_ascii_uppercase().as_str(),
+                    "A" | "B" | "C" | "D"
+                ),
+                "aime" => reference.parse::<u16>().is_ok_and(|n| n <= 999),
+                "json" => serde_json::from_str::<Value>(reference).is_ok(),
+                _ => true,
+            },
+            "Invalid reference for {grading} grading"
+        );
+    }
     if let Some(model) = obj.remove("model") {
         ensure!(
             model == p.model,
@@ -232,6 +263,25 @@ pub fn prepare(p: &mut Plan, c: &Counter) -> Result<()> {
     p.dataset.flow = None;
     p.dataset.records.clear();
     p.dataset.hash.clear();
+    if p.dataset.quality {
+        ensure!(
+            !p.dataset.jsonl.trim().is_empty()
+                && p.dataset.workflow.is_empty()
+                && p.dataset.mix.is_empty()
+                && !p.dataset.wrap
+                && !p.dataset.shuffle
+                && p.levels.len() == 1
+                && p.load == "concurrency"
+                && p.warmup == 0
+                && p.retries == 0
+                && p.experiment.trials == 1
+                && p.experiment.hold_trials == 0
+                && p.experiment.search == "grid"
+                && p.traffic.cancel_fraction == 0.
+                && !matches!(p.provider.as_str(), "Embeddings" | "Rerank"),
+            "Quality evaluation needs ordered labeled JSONL, one fixed concurrency level, no retries, warm-up or simulated cancellations"
+        );
+    }
     if !p.dataset.active() {
         return Ok(());
     }
@@ -302,6 +352,12 @@ pub fn prepare(p: &mut Plan, c: &Counter) -> Result<()> {
             !records.is_empty() && (p.dataset.wrap || records.len() >= p.requests.max(p.warmup)),
             "Supply enough records for each phase or allow wrapping"
         );
+        if p.dataset.quality {
+            ensure!(
+                records.len() == p.requests,
+                "Quality evaluation needs one request per record"
+            );
+        }
         if p.dataset.shuffle {
             let seed = p.experiment.workload_seed.unwrap_or(42);
             for i in (1..records.len()).rev() {
@@ -402,6 +458,15 @@ impl Work<'_> {
 fn grade(kind: &str, text: &str, answer: &str) -> Option<bool> {
     if kind == "exact" {
         return Some(text.trim() == answer.trim());
+    }
+    if kind == "contains" {
+        return Some(text.to_lowercase().contains(&answer.trim().to_lowercase()));
+    }
+    if kind == "json" {
+        return Some(
+            serde_json::from_str::<Value>(text).ok()?
+                == serde_json::from_str::<Value>(answer).ok()?,
+        );
     }
     let text = text.trim().trim_end_matches('.');
     match kind {
