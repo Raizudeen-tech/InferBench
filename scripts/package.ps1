@@ -23,7 +23,7 @@ $stage = Join-Path $root "target/packages/staging-$([Guid]::NewGuid().ToString('
 New-Item -ItemType Directory -Force -Path "$stage/skills/inferbench" | Out-Null
 New-Item -ItemType Directory -Force -Path "$stage/docs" | Out-Null
 Get-ChildItem -LiteralPath "$root/docs" -Filter '*.md' -File |
-    Where-Object Name -ne 'gateway-plan.md' | Copy-Item -Destination "$stage/docs"
+    Where-Object { $_.Name -notin 'gateway-plan.md', 'studio-gateway-setup.md' } | Copy-Item -Destination "$stage/docs"
 New-Item -ItemType Directory -Force -Path "$stage/examples" | Out-Null
 Copy-Item -LiteralPath "$root/examples/chat.toml" -Destination "$stage/examples"
 Copy-Item -LiteralPath $exe -Destination $stage

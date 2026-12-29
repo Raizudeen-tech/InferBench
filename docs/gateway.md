@@ -2,12 +2,44 @@
 
 Use Gateway to monitor and limit applications that call an OpenAI-compatible endpoint. Traffic sent directly to a provider is outside the gateway's control. Studio and the gateway run independently. Closing the Studio tab leaves the gateway running.
 
-## Start locally
+## Enable the background gateway
+
+Open **Gateway → Enable gateway** in native Studio and approve the operating system prompt. This installs a separate copy of InferBench for this computer, starts it immediately and registers it for system boot before sign-in. Opening the Gateway tab alone only checks status. No browser, terminal or Studio process needs to stay open.
+
+Studio reconnects automatically from the account that enabled the gateway. It checks the local browser's operating system account and uses a private credential that changes whenever the gateway starts. Client apps use their own keys. The managed gateway listens on `http://127.0.0.1:8090/v1`. If another process owns port 8090, Studio leaves it alone.
+
+1. Choose **Add route** and point the alias at an existing model endpoint. A local endpoint without authentication can leave **API key env var** blank.
+2. Under **Access & limits**, create a client key for the alias. Save it in the application's secret store when shown.
+3. Give the application the inference base URL, client key and alias. [Call an alias](#call-an-alias) shows an example. Gateway does not start the model server.
+
+Use **Manage gateway** for changes. The operating system may require administrator approval again. Stopping or restarting the gateway can interrupt active requests. Closing Studio has no effect on requests.
+
+| Control | Effect |
+| --- | --- |
+| **Stop** | Stop now. The gateway starts at the next system boot or when you click **Start gateway**. |
+| **Restart** | Restart now and reload the service environment. |
+| **Disable gateway** | Stop and unregister the boot entry. Keep routes, keys, limits and history on this computer. |
+
+Disable the gateway before removing InferBench. To refresh its installed copy after an upgrade, disable it and enable it again from the new version. This does not migrate independent CLI databases. To keep using an existing instance, [connect under Advanced](#connect-to-an-existing-gateway).
+
+### Operating system requirements
+
+| Platform | Boot entry | Managed data |
+| --- | --- | --- |
+| Windows x64 | **InferBench Gateway** startup task under Local Service | `%ProgramFiles%\InferBenchGateway\state` |
+| macOS | System LaunchDaemon `org.inferbench.gateway` running as the installing user | `/Library/Application Support/InferBenchGateway/state` |
+| Linux | System service `inferbench-gateway.service` running as the installing user | `/var/lib/inferbench-gateway/state` |
+
+Use a regular desktop account for Studio. Linux needs systemd, pkexec and a graphical authorization agent. Managed controls require a local browser on the same computer. They are unavailable in Docker and agent dashboards. If startup fails, check port 8090 and the relevant task history or system service log.
+
+**Provider keys** must be available to the background process at boot. Environment variables set in an interactive shell do not carry over. Use the service's environment for the required `INFERBENCH_UPSTREAM_*` variables. Studio flags routes with missing credentials. Keep secrets out of command arguments and application URLs. A provider or model server that starts only after sign-in will remain unavailable until it starts.
+
+## Connect to an existing gateway
 
 1. Start Studio with `inferbench serve`. Open its printed address, usually [http://127.0.0.1:8080/](http://127.0.0.1:8080/).
 2. In a second terminal, make any required provider keys available to the gateway process as environment variables beginning with `INFERBENCH_UPSTREAM_`. For example, use the name `INFERBENCH_UPSTREAM_LOCAL`. Leave the credential field blank for an unauthenticated loopback fixture.
 3. Run `inferbench gateway serve`. In a Windows checkout, replace `inferbench` in these commands with `.\target\release\inferbench.exe`. In a Linux or macOS checkout, use `./target/release/inferbench`.
-4. Open **Gateway** in Studio. Enter the management port (default `8091`) and the private token printed once in the interactive terminal. Studio holds the token in memory. Disconnect or leave the page to discard it.
+4. Open **Gateway → Advanced → Connect to an existing gateway** in Studio. Enter the management port (default `8091`) and the private token printed once in the interactive terminal. Studio holds this manually entered token in memory. Disconnect or leave the page to discard it.
 5. Under **Routes**, add an alias such as `chat-fast`. Choose the protocol, enter the API base including its version path (for example `http://127.0.0.1:8000/v1`), and enter the exact upstream model ID. Enter only the credential variable's name. **Validate** checks configuration without sending a prompt. Save the route.
 6. Under **Access & limits**, create a client, give it an owner and allow it to use `chat-fast`. Copy the key when issued and store it in the application's secret store. Rotation replaces the key and revocation blocks subsequent admissions. Requests already sent to a provider can still finish.
 

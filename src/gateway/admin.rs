@@ -367,6 +367,24 @@ fn status(db: &Connection, g: &Gateway, v: &Value, viewer: bool) -> Result<Value
         for client in &mut clients {
             client["prefix"] = json!("");
         }
+    } else {
+        // A boot task does not inherit variables from an interactive shell.
+        // Identify affected routes without returning credentials or values.
+        let missing: Vec<_> = routes
+            .iter()
+            .filter(|r| {
+                r["targets"].as_array().is_some_and(|targets| {
+                    targets.iter().any(|target| {
+                        target["key_env"].as_str().is_some_and(|name| {
+                            !name.is_empty()
+                                && std::env::var(name).map_or(true, |value| value.is_empty())
+                        })
+                    })
+                })
+            })
+            .map(|r| &r["alias"])
+            .collect();
+        value["missing_credentials"] = json!(missing);
     }
     value["routes"] = json!(routes);
     value["clients"] = json!(clients);

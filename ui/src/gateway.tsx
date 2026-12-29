@@ -165,6 +165,7 @@ type SeriesPoint = {
 }
 
 type GatewayStatus = {
+  missing_credentials?: string[]
   readonly: boolean
   users: Record<string, Limits>
   base_url: string
@@ -197,10 +198,9 @@ type Filters = {
   search: string
 }
 
-type Connection = {
-  port: number
-  admin: string
-}
+type Connection = { managed: true } | { managed: false; port: number; admin: string }
+type ServiceState = { enabled: boolean; running: boolean }
+type ServiceAction = 'inspect' | 'enable' | 'start' | 'restart' | 'stop' | 'disable'
 
 type SecretReveal = {
   title: string
@@ -299,7 +299,6 @@ const DEFAULT_FILTERS: Filters = {
 
 const POLL_MS = 5000
 const EVENTS_PER_PAGE = 25
-const LAUNCH_CMD = 'inferbench gateway serve'
 
 const emptyLimits = (): Limits => ({
   rpm: 0,
@@ -1155,7 +1154,12 @@ export function GatewayPage({
   const reqSeqRef = useRef(0)
   const inFlightPollRef = useRef(false)
 
-  // Connect form (admin token stays in memory ONLY)
+  const [service, setService] = useState<ServiceState | null>(null)
+  const [pending, setPending] = useState<ServiceAction | null>('inspect')
+  const [serviceError, setServiceError] = useState('')
+  const [showControls, setShowControls] = useState(false)
+
+  // Only a manually connected session holds a management token in the browser.
   const [portInput, setPortInput] = useState('8091')
   const [adminInput, setAdminInput] = useState('')
   const [showAdmin, setShowAdmin] = useState(false)
@@ -1258,7 +1262,9 @@ export function GatewayPage({
 
   const callGateway = useCallback(
     async (session: Connection, op: string, payload: Record<string, unknown> = {}) => {
-      return api('gateway', { port: session.port, admin: session.admin, op, ...payload })
+      return session.managed
+        ? api('gateway/managed', { op, ...payload })
+        : api('gateway', { port: session.port, admin: session.admin, op, ...payload })
     },
     [],
   )
@@ -1311,6 +1317,7 @@ export function GatewayPage({
     reqSeqRef.current += 1
     inFlightPollRef.current = false
     setConn(null)
+    setShowControls(false)
     setOwner('')
     setOwnerLimits(emptyLimits())
     setOwnerPreview(null)
@@ -1350,6 +1357,47 @@ export function GatewayPage({
     setSecretReveal(null)
   }, [])
 
+  const runService = useCallback(
+    async (action: ServiceAction) => {
+      const generation = ++sessionGenRef.current
+      setPending(action)
+      setServiceError('')
+      const inspect = () => api('gateway/service', { action: 'inspect' }) as Promise<ServiceState>
+      try {
+        const next: ServiceState = await api('gateway/service', { action })
+        if (generation !== sessionGenRef.current) return
+        setService(next)
+        if (next.running) {
+          const session: Connection = { managed: true }
+          const data = await callGateway(session, 'status', DEFAULT_FILTERS)
+          if (generation !== sessionGenRef.current) return
+          setConn(session)
+          setAdminInput('')
+          applyStatus(data, true)
+          setShowControls(false)
+        } else if (action === 'stop' || action === 'disable') {
+          setPending(null)
+          disconnect()
+        }
+      } catch (err) {
+        if (generation !== sessionGenRef.current) return
+        setServiceError(errMsg(err))
+        // A task can be registered even if its first launch failed.
+        if (action !== 'inspect') {
+          const actual = await inspect().catch(() => null)
+          if (generation === sessionGenRef.current && actual) setService(actual)
+        }
+      } finally {
+        if (generation === sessionGenRef.current) setPending(null)
+      }
+    },
+    [applyStatus, callGateway, disconnect],
+  )
+
+  useEffect(() => {
+    void runService('inspect')
+  }, [runService])
+
   const handleConnect = async (e?: React.FormEvent) => {
     e?.preventDefault()
     const port = Number(portInput.trim())
@@ -1367,7 +1415,7 @@ export function GatewayPage({
     const gen = ++sessionGenRef.current
     const seq = ++reqSeqRef.current
     try {
-      const session: Connection = { port, admin }
+      const session: Connection = { managed: false, port, admin }
       const res = (await callGateway(session, 'status', DEFAULT_FILTERS)) as GatewayStatus
       if (gen !== sessionGenRef.current || seq !== reqSeqRef.current) return
       if (!res || typeof res.base_url !== 'string' || !res.summary) {
@@ -2064,77 +2112,108 @@ export function GatewayPage({
     filters.search.trim() !== '' ||
     filters.minutes !== 60
 
-  /* ---------- Disconnected View ---------- */
+  const serviceAlert = serviceError && (
+    <div className="gw-alert bad" role="alert">
+      <div className="gw-alert-body">
+        <AlertTriangle size={15} />
+        {serviceError}
+      </div>
+    </div>
+  )
+  const changeService = (action: 'stop' | 'restart' | 'disable') => {
+    const question =
+      action === 'disable'
+        ? 'Stop the gateway and turn off startup at system boot? Routes and keys will be kept.'
+        : action === 'stop'
+          ? 'Stop the gateway until the next boot or manual start?'
+          : 'Restart the gateway now?'
+    if (
+      window.confirm(question + (service?.running ? ' Active requests may be interrupted.' : ''))
+    ) {
+      void runService(action)
+    }
+  }
 
   if (!conn) {
+    const action = !service || service.running ? 'inspect' : service.enabled ? 'start' : 'enable'
+    const button =
+      action === 'inspect' ? 'Reconnect' : action === 'start' ? 'Start gateway' : 'Enable gateway'
     return (
       <div className="gw-page" ref={rootRef}>
-        <div className="gw-connect-shell">
-          <div className="card pad gw-connect-hero">
+        <div className="card pad gw-connect-shell">
+          <div className="gw-connect-hero">
             <span className="gw-connect-eyebrow">
-              <Shield size={13} /> Local gateway control
+              <Server size={14} /> Local gateway
             </span>
-            <h2>Connect your gateway</h2>
+            <h2>
+              {pending === 'inspect'
+                ? 'Checking gateway…'
+                : service?.running
+                  ? 'Gateway is running'
+                  : service?.enabled
+                    ? 'Gateway is stopped'
+                    : 'Run Gateway in the background'}
+            </h2>
             <p>
-              See which apps are using each model and set limits on traffic and spend. Only requests
-              sent through the gateway appear here.
+              Route your apps through InferBench to track model usage and set limits. Gateway keeps
+              working when you close Studio.
             </p>
-            <div className="gw-feature-list">
-              <div className="gw-feature-item">
-                <Activity size={16} />
-                <div>
-                  <strong>Live traffic &amp; percentiles</strong>
-                  <small>
-                    Requests, in-flight load, P50/P95 latency, TTFT, and token coverage.
-                  </small>
-                </div>
-              </div>
-              <div className="gw-feature-item">
-                <GitBranch size={16} />
-                <div>
-                  <strong>Aliases &amp; upstream failover</strong>
-                  <small>
-                    Weighted targets, env-var credentials, timeouts, and dry validation.
-                  </small>
-                </div>
-              </div>
-              <div className="gw-feature-item">
-                <KeyRound size={16} />
-                <div>
-                  <strong>Multi-user keys &amp; allowlists</strong>
-                  <small>
-                    One-time keys, rotation, revocation, owner tracking, and route scoping.
-                  </small>
-                </div>
-              </div>
-              <div className="gw-feature-item">
-                <ShieldCheck size={16} />
-                <div>
-                  <strong>Observe or enforce limits</strong>
-                  <small>Rate, burst, concurrency, token, and USD caps with dry-run preview.</small>
-                </div>
+            <div className="gw-service-buttons">
+              <button
+                className="primary"
+                type="button"
+                disabled={!!pending || connecting}
+                onClick={() => void runService(action)}
+              >
+                {pending ? <RefreshCw className="gw-spin" size={16} /> : <Play size={16} />}
+                {pending ? (pending === 'inspect' ? 'Checking…' : 'Updating gateway…') : button}
+              </button>
+              {service?.enabled && (
+                <button
+                  type="button"
+                  disabled={!!pending || connecting}
+                  onClick={() => changeService('disable')}
+                >
+                  Disable gateway
+                </button>
+              )}
+            </div>
+            <small className="gw-subtle">
+              Your operating system may ask for administrator approval.
+            </small>
+            {serviceAlert}
+          </div>
+          <div className="gw-service-details">
+            <div>
+              <Clock size={18} />
+              <div>
+                <strong>Start at system boot</strong>
+                <small>Available before sign-in, without a terminal or browser window.</small>
               </div>
             </div>
-            <div className="gw-launch-box">
-              <div className="gw-launch-head">
-                <span>Launch the gateway process locally</span>
-                <CopyBtn text={LAUNCH_CMD} label="Copy command" notify={notify} />
+            <div>
+              <Lock size={18} />
+              <div>
+                <strong>Only on this computer</strong>
+                <small>Studio handles the connection. Each app gets its own client key.</small>
               </div>
-              <div className="gw-code-line">
-                <code>{LAUNCH_CMD}</code>
+            </div>
+            <div>
+              <GitBranch size={18} />
+              <div>
+                <strong>Connect your first app</strong>
+                <small>Add a model route, then issue a key and copy the gateway URL.</small>
               </div>
-              <small>
-                Binds to loopback and stays off by default. Closing Studio leaves running
-                applications connected. Copy the management port and admin token printed by the
-                command.
-              </small>
             </div>
           </div>
+        </div>
 
-          <form className="card pad gw-connect-form" onSubmit={(e) => void handleConnect(e)}>
+        <details className="card gw-advanced">
+          <summary>Advanced · Connect to an existing gateway</summary>
+          <form className="gw-connect-form" onSubmit={(e) => void handleConnect(e)}>
             <div className="heading tight">
               <div>
-                <h3>Connect to gateway</h3>
+                <h3>Standalone gateway</h3>
                 <small>Credentials stay in memory for this session only.</small>
               </div>
               <span className="gw-pill">
@@ -2198,17 +2277,16 @@ export function GatewayPage({
               </div>
             )}
 
-            <button type="submit" className="primary" disabled={connecting}>
+            <button type="submit" className="primary" disabled={connecting || !!pending}>
               {connecting ? <RefreshCw size={15} className="gw-spin" /> : <Zap size={15} />}
               {connecting ? 'Connecting…' : 'Connect'}
             </button>
 
             <p className="gw-subtle" style={{ margin: 0 }}>
-              No requests are sent until you click Connect. Inference client keys do not grant
-              management access.
+              Use the port and token from your standalone gateway. App keys cannot manage it.
             </p>
           </form>
-        </div>
+        </details>
       </div>
     )
   }
@@ -2334,7 +2412,11 @@ export function GatewayPage({
             <h2>{status?.readonly ? 'Read-only access' : 'Gateway'}</h2>
             <span className={'gw-pill ' + (pollError ? 'warn' : 'ok')}>
               <span className="gw-pill-dot" />
-              {pollError ? 'Degraded sync' : 'Connected'} · :{conn.port}
+              {pollError
+                ? 'Connection lost'
+                : conn.managed
+                  ? 'Running · Starts at boot'
+                  : 'Connected · :' + conn.port}
             </span>
           </div>
           {status?.base_url && (
@@ -2368,13 +2450,94 @@ export function GatewayPage({
             <RefreshCw size={13} className={refreshing ? 'gw-spin' : undefined} />
             Refresh
           </button>
-          <button type="button" className="gw-btn-sm gw-btn-danger" onClick={disconnect}>
-            <LogOut size={13} />
-            Disconnect
-          </button>
+          {conn.managed ? (
+            <button
+              type="button"
+              className="gw-btn-sm"
+              aria-expanded={showControls}
+              onClick={() => setShowControls(!showControls)}
+            >
+              <SlidersHorizontal size={13} /> Manage gateway
+            </button>
+          ) : (
+            <button type="button" className="gw-btn-sm gw-btn-danger" onClick={disconnect}>
+              <LogOut size={13} /> Disconnect
+            </button>
+          )}
         </div>
       </div>
 
+      {conn.managed && showControls && (
+        <div className="card pad gw-topbar">
+          <div className="gw-topbar-meta">
+            <h3>Start at system boot</h3>
+            <small className="gw-subtle">
+              Stopping pauses the gateway until the next boot. Disabling also removes automatic
+              startup.
+            </small>
+          </div>
+          <div className="gw-topbar-actions">
+            {pending && <RefreshCw className="gw-spin" size={15} />}
+            <button type="button" disabled={!!pending} onClick={disconnect}>
+              Use another gateway
+            </button>
+            <button type="button" disabled={!!pending} onClick={() => changeService('restart')}>
+              Restart
+            </button>
+            <button type="button" disabled={!!pending} onClick={() => changeService('stop')}>
+              Stop
+            </button>
+            <button
+              type="button"
+              className="gw-btn-danger"
+              disabled={!!pending}
+              onClick={() => changeService('disable')}
+            >
+              Disable gateway
+            </button>
+          </div>
+        </div>
+      )}
+      {conn.managed && serviceAlert}
+      {!!status?.missing_credentials?.length && (
+        <div role="alert" className="gw-alert warn">
+          <div className="gw-alert-body">
+            <AlertTriangle size={15} />
+            <span>
+              Provider credentials are missing for {status.missing_credentials.join(', ')}. Set the
+              required variables in the gateway environment and restart it.
+            </span>
+          </div>
+        </div>
+      )}
+      {conn.managed && tab === 'overview' && (!routes.length || !clients.length) && (
+        <div className="card pad gw-topbar">
+          <div className="gw-topbar-meta">
+            <h3>{routes.length ? 'Give your app access' : 'Connect a model'}</h3>
+            <small className="gw-subtle">
+              {routes.length
+                ? 'Issue a client key for an app and choose which routes it can use.'
+                : 'Add a route to tell Gateway where to send model requests.'}
+            </small>
+          </div>
+          <button
+            type="button"
+            className="primary"
+            onClick={() => {
+              if (routes.length) {
+                setTab('access')
+                startNewClient()
+              } else {
+                setTab('routes')
+                startNewRoute()
+              }
+            }}
+          >
+            <Plus size={15} />
+            {routes.length ? 'Create client key' : 'Add route'}
+          </button>
+        </div>
+      )}
       {/* Tabs + sync timestamp */}
       <div className="gw-nav-row">
         <div className="tabs gw-tabs" role="tablist" aria-label="Gateway sections">
@@ -2461,8 +2624,16 @@ export function GatewayPage({
             >
               Retry
             </button>
-            <button type="button" className="gw-btn-sm" onClick={disconnect}>
-              Disconnect
+            <button
+              type="button"
+              className="gw-btn-sm"
+              disabled={!!pending}
+              onClick={() => {
+                disconnect()
+                if (conn.managed) void runService('inspect')
+              }}
+            >
+              {conn.managed ? 'Check service' : 'Disconnect'}
             </button>
           </div>
         </div>
@@ -3612,6 +3783,8 @@ export function GatewayPage({
                   <small className="gw-subtle">
                     Use a variable such as INFERBENCH_UPSTREAM_KEY or leave it blank for local
                     endpoints.
+                    {conn.managed &&
+                      ' Set it in the boot service environment. Shell variables are unavailable at startup.'}
                   </small>
                 </div>
                 <button
@@ -3868,9 +4041,7 @@ export function GatewayPage({
                 })}
               </div>
             ) : (
-              <div className="gw-empty">
-                All usage reservations are settled.
-              </div>
+              <div className="gw-empty">All usage reservations are settled.</div>
             )}
           </div>
 

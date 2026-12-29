@@ -30,6 +30,8 @@ The Windows launcher picks a free port and opens Studio. If you downloaded the w
 
 For a manual start, run `.\inferbench.exe serve` on Windows or `./inferbench serve` on macOS and Linux. Open the printed address, usually [http://127.0.0.1:8080/](http://127.0.0.1:8080/). If the port is busy, add `--port 0`. Keep the terminal open and press **Ctrl+C** to stop Studio.
 
+For an optional local [application gateway](docs/gateway.md), open **Gateway → Enable gateway** in native Studio. Approve the system prompt once to install it and start it now and at system boot. It runs independently of Studio without a terminal. Existing standalone gateways can connect under **Advanced**.
+
 ## Run your first benchmark
 
 1. Choose **Quick chat** on the empty dashboard or **New benchmark** in an existing workspace.
