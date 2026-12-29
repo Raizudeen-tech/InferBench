@@ -18,6 +18,10 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v6
+      - name: Match the tag to the manifest
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: test "$GITHUB_REF_NAME" = "v$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)"
       - uses: actions/setup-node@v6
         with:
           node-version: 24
@@ -34,13 +38,18 @@ jobs:
           set -euo pipefail
           rustup update stable --no-self-update
           cargo +stable test --locked
-          cargo +stable build --release --locked --features portable-tls
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            RUSTFLAGS="-C target-feature=+crt-static" cargo +stable build --target x86_64-pc-windows-msvc --release --locked --features portable-tls
+            cp target/x86_64-pc-windows-msvc/release/inferbench.exe target/release/
+          else
+            cargo +stable build --release --locked --features portable-tls
+          fi
       - name: Test release binary on local fixtures
         shell: pwsh
         run: |
           $exe = if ($IsWindows) { 'inferbench.exe' } else { 'inferbench' }
           $env:INFERBENCH_BIN = (Resolve-Path "target/release/$exe").Path
-          node --test tests/metrics.test.js tests/runner.test.js tests/studio.test.js tests/issues.test.js tests/agent.test.js tests/commands.test.js tests/experiments.test.js tests/protocols.test.js tests/sessions.test.js tests/suite.test.js tests/guides.test.js
+          node --test tests/metrics.test.js tests/runner.test.js tests/studio.test.js tests/issues.test.js tests/agent.test.js tests/commands.test.js tests/experiments.test.js tests/protocols.test.js tests/sessions.test.js tests/suite.test.js tests/guides.test.js tests/gateway.test.js
       - name: Test optional integrations offline
         if: runner.os == 'Linux'
         run: |
@@ -57,12 +66,38 @@ jobs:
           if ($IsWindows) {
             Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
             $installer = Get-ChildItem $unpacked -Recurse -Filter install.ps1
+            & (Join-Path $installer.DirectoryName 'Start-InferBench.cmd') --check
+            if ($LASTEXITCODE) { throw 'Packaged launcher failed' }
+            & ./Start-InferBench.cmd --check
+            if ($LASTEXITCODE) { throw 'Checkout launcher failed' }
             & $installer.FullName -BinDir $dest
           } else {
             tar -xzf $archive -C $unpacked
             $installer = Get-ChildItem $unpacked -Recurse -Filter install.sh
             sh $installer.FullName $dest
           }
+      - name: Build and smoke-test the Docker distribution
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          version=$(target/release/inferbench --version | awk '{print $2}')
+          image="inferbench:$version"
+          mkdir "$RUNNER_TEMP/image"
+          cp target/release/inferbench "$RUNNER_TEMP/image/"
+          docker build --target distribution -f Dockerfile -t "$image" "$RUNNER_TEMP/image"
+          docker run -d --name studio -p 127.0.0.1:8080:8080 -v history:/history "$image"
+          trap 'docker rm -f studio' EXIT
+          url=http://127.0.0.1:8080
+          status=$(curl -sS --retry 8 --retry-connrefused --retry-all-errors -o /dev/null -w '%{http_code}' "$url/api/bootstrap")
+          test "$status" = 401
+          password=$(docker logs studio | awk '/Container login:/ {print $NF}')
+          test -n "$password"
+          curl -fsS -u "inferbench:$password" "$url/" | grep -q 'app.js'
+          curl -fsS -u "inferbench:$password" "$url/api/bootstrap" | jq -e --arg v "$version" '.version == $v'
+          cd target/packages
+          file="inferbench-$version-docker-linux-x64.tar.gz"
+          docker save "$image" | gzip > "$file"
+          sha256sum "$file" > "$file.sha256"
       - uses: actions/upload-artifact@v7
         with:
           name: inferbench-${{ matrix.runner }}
@@ -89,5 +124,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd packages
+          test "$(ls -1 *.sha256 | wc -l)" = 5
           sha256sum --check *.sha256
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes ./*

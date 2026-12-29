@@ -13,7 +13,10 @@ test('Studio runner, accounting and persistence', { timeout: 60000 }, async (t) 
   const work = fs.mkdtempSync(path.resolve('target', 'studio-'))
   const calls = []
   const fixture = createServer(async (req, res) => {
-    if (req.url.endsWith('/models')) return res.end('{"data":[{"id":"fixture"}]}')
+    if (req.url.endsWith('/models')) {
+      assert.equal(req.url, '/v1/models')
+      return res.end('{"data":[{"id":"fixture"}]}')
+    }
     let raw = ''
     for await (const s of req) raw += s
     const b = JSON.parse(raw)
@@ -135,6 +138,8 @@ test('Studio runner, accounting and persistence', { timeout: 60000 }, async (t) 
   }
   assert.equal((await fetch(url + 'run', { method: 'POST' })).status, 403)
   assert.deepEqual(await api('models', plan), ['fixture'])
+  for (const provider of ['Responses', 'Completions', 'Embeddings', 'Rerank', 'Anthropic'])
+    assert.deepEqual(await api('models', {...plan, provider}), ['fixture'])
   assert.equal((await api('preview', plan)).measured, 2)
   const { defaults, recipes } = await api('bootstrap')
   const { applyRecipe, recipeMatches, draftIssue } = await import('../ui/src/data.ts')

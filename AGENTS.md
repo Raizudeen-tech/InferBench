@@ -5,7 +5,7 @@ Choose the workflow that matches the user's request. Starting Studio, checking t
 ## Start or reopen the dashboard
 
 1. For a saved HTML report, link the file directly. For an agent run, use the `dashboard_url` returned by InferBench while it is active. After it expires, use the saved HTML.
-2. For the full Studio workspace, use the installed `inferbench` or the release binary under `target/release/`. See [Start the dashboard](README.md#start-the-dashboard) for platform paths. If the executable is missing, use a trusted package or [build from source](README.md#build-from-source).
+2. For the full Studio workspace, use the installed `inferbench` or the release binary under `target/release/`. On Windows x64, a fresh checkout or extracted package can run `Start-InferBench.cmd` directly. The checkout launcher verifies and extracts the bundled portable ZIP if needed. No development tools are required. See [Start the dashboard](README.md#start-the-dashboard) for platform paths. If no matching package is available, [build from source](README.md#build-from-source).
 3. Reuse a running InferBench workspace when appropriate. Otherwise run `inferbench serve` from the same working directory as before, or pass `--data-dir PATH` for a particular history. If port 8080 is occupied, use `inferbench serve --port 0` to choose a free port. Leave the server running.
 4. Verify that the printed loopback URL loads and that `/api/bootstrap` returns a version. Share the actual URL and how to stop the server. Never start a model benchmark just to open Studio.
 

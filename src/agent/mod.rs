@@ -206,6 +206,23 @@ pub(crate) async fn studio_history() -> Result<Value> {
 pub(crate) fn studio_report(id: u64) -> Result<Value> {
     Store::open()?.report(id)
 }
+pub(crate) fn studio_setup() -> Result<Value> {
+    policy::setup_info(&home_path()?)
+}
+pub(crate) async fn studio_doctor() -> Result<Value> {
+    Store::open()?.doctor().await
+}
+pub(crate) fn studio_save_profile(name: &str, replace: bool, value: Value) -> Result<Value> {
+    let profile: policy::Profile =
+        serde_json::from_value(value).context("Invalid profile fields")?;
+    policy::save_profile(&home_path()?, name, replace, profile)
+}
+pub(crate) fn studio_remove_profile(name: &str) -> Result<Value> {
+    policy::remove_profile(&home_path()?, name)
+}
+pub(crate) async fn studio_control(id: u64, action: &str) -> Result<Value> {
+    Store::open()?.control(id, action).await
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -332,7 +349,7 @@ impl Mcp {
         call(Operation::DiscoverLocal {}).await
     }
     #[tool(
-        description = "List smoke, long_context, latency, capacity and cache recipes. Preview with a model and target to check the expanded workload against approved limits."
+        description = "List smoke, long_context, latency, capacity, automatic and cache recipes. Preview with a model and target to check the expanded workload against approved limits."
     )]
     async fn list_recipes(&self) -> CallToolResult {
         call(Operation::ListRecipes {}).await

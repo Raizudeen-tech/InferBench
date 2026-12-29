@@ -203,6 +203,43 @@ pub fn url_for(raw: &str) -> Result<Url> {
     Ok(u)
 }
 impl Price {
+    pub(crate) fn validate_spend(&self, spend: f64) -> Result<()> {
+        let c = self;
+        ensure!(
+            [
+                c.input,
+                c.cached,
+                c.write,
+                c.output,
+                c.hourly,
+                c.reasoning.unwrap_or_default(),
+                c.inr,
+                spend
+            ]
+            .iter()
+            .all(|v| (0.0..=1e10).contains(v))
+                && (0.01..=1000.).contains(&c.multiplier),
+            "Invalid pricing"
+        );
+        ensure!(
+            c.currency == "USD" || (c.currency == "INR" && c.inr > 0.),
+            "Enter INR per USD"
+        );
+        ensure!(
+            spend == 0.
+                || (c.enabled
+                    && (c.input
+                        + c.output
+                        + c.hourly
+                        + c.cached
+                        + c.write
+                        + c.reasoning.unwrap_or_default()
+                        > 0.)),
+            "Set nonzero prices before enabling a spend limit"
+        );
+        Ok(())
+    }
+
     fn scale(&self, n: usize) -> f64 {
         if self.threshold > 0 && n > self.threshold {
             self.multiplier
@@ -643,38 +680,7 @@ impl Plan {
             "Readiness timeout must be 0–300 seconds"
         );
         let c = &self.prices;
-        ensure!(
-            [
-                c.input,
-                c.cached,
-                c.write,
-                c.output,
-                c.hourly,
-                c.reasoning.unwrap_or_default(),
-                c.inr,
-                self.spend
-            ]
-            .iter()
-            .all(|v| (0.0..=1e10).contains(v))
-                && (0.01..=1000.).contains(&c.multiplier),
-            "Invalid pricing"
-        );
-        ensure!(
-            c.currency == "USD" || (c.currency == "INR" && c.inr > 0.),
-            "Enter INR per USD"
-        );
-        ensure!(
-            self.spend == 0.
-                || (c.enabled
-                    && (c.input
-                        + c.output
-                        + c.hourly
-                        + c.cached
-                        + c.write
-                        + c.reasoning.unwrap_or_default()
-                        > 0.)),
-            "Set nonzero prices before enabling a spend limit"
-        );
+        c.validate_spend(self.spend)?;
         let prep = match self.mode.as_str() {
             "generated" => self.parts,
             "pressure" => self.documents,

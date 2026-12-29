@@ -13,20 +13,20 @@ use std::{collections::BTreeMap, env, fs, path::Path};
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Profile {
-    base_url: String,
-    provider: String,
-    models: Vec<String>,
-    api_key_env: Option<String>,
-    max_attempts: usize,
-    max_concurrency: usize,
-    max_tokens: u64,
+pub(crate) struct Profile {
+    pub(crate) base_url: String,
+    pub(crate) provider: String,
+    pub(crate) models: Vec<String>,
+    pub(crate) api_key_env: Option<String>,
+    pub(crate) max_attempts: usize,
+    pub(crate) max_concurrency: usize,
+    pub(crate) max_tokens: u64,
     #[serde(default)]
-    max_spend_usd: f64,
+    pub(crate) max_spend_usd: f64,
     #[serde(default)]
-    prices: Price,
+    pub(crate) prices: Price,
     #[serde(default)]
-    monitor: bool,
+    pub(crate) monitor: bool,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema, Default)]
@@ -99,6 +99,190 @@ pub fn list(home: &Path) -> Result<Value> {
     Ok(
         json!({"profiles":profiles(home)?,"path":home.join("profiles.toml"),"local_default":"One unauthenticated Quick chat request on loopback"}),
     )
+}
+
+fn validate_profile_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 64
+            && name.as_bytes()[0].is_ascii_alphanumeric()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "Profile name must be 1-64 characters using letters, numbers, '-' or '_', starting with a letter or number."
+    );
+    Ok(())
+}
+
+fn validate_env_name(name: &str) -> Result<()> {
+    let bytes = name.as_bytes();
+    ensure!(
+        !bytes.is_empty()
+            && bytes.len() <= 128
+            && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'_'),
+        "Environment variable name must use only letters, digits, and underscores (never paste the secret value)."
+    );
+    Ok(())
+}
+
+fn validate_profile(p: &mut Profile) -> Result<()> {
+    p.base_url = p.base_url.trim().to_string();
+    url_for(&p.base_url)?;
+    ensure!(
+        matches!(p.provider.as_str(), "OpenAI compatible" | "Ollama"),
+        "Provider must be 'OpenAI compatible' or 'Ollama'."
+    );
+    let mut cleaned = Vec::with_capacity(p.models.len());
+    for m in &p.models {
+        let trimmed = m.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        ensure!(
+            trimmed.len() <= 256 && !trimmed.bytes().any(|b| b < 0x20 || b == 0x7f),
+            "Model IDs must be up to 256 bytes without control characters."
+        );
+        if !cleaned.iter().any(|existing: &String| existing == trimmed) {
+            cleaned.push(trimmed.to_string());
+        }
+    }
+    ensure!(!cleaned.is_empty(), "Add at least one allowed model ID.");
+    p.models = cleaned;
+    if let Some(var) = &mut p.api_key_env {
+        let trimmed = var.trim().to_string();
+        if trimmed.is_empty() {
+            p.api_key_env = None;
+        } else {
+            validate_env_name(&trimmed)?;
+            *var = trimmed;
+        }
+    }
+    ensure!(
+        p.max_attempts > 0 && p.max_attempts <= 100_000,
+        "Max attempts must be between 1 and 100,000."
+    );
+    ensure!(
+        p.max_concurrency > 0 && p.max_concurrency <= 256,
+        "Max concurrency must be between 1 and 256."
+    );
+    ensure!(
+        p.max_tokens > 0 && p.max_tokens <= 100_000_000_000,
+        "Max tokens must be a positive number."
+    );
+    p.prices.validate_spend(p.max_spend_usd)
+}
+
+// Keep the lock on a stable sibling file because writes replace profiles.toml.
+fn lock_profiles(home: &Path) -> Result<fs::File> {
+    let mut dir = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dir.mode(0o700);
+    }
+    dir.recursive(true).create(home)?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(home.join(".profiles.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn write_profiles(home: &Path, map: &BTreeMap<String, Profile>) -> Result<()> {
+    let content = toml::to_string_pretty(map).context("Failed to serialize profiles.toml")?;
+    let target = home.join("profiles.toml");
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("No random source"))?;
+    let temp = home.join(format!(".profiles.{:016x}.tmp", u64::from_le_bytes(bytes)));
+    {
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&temp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+    }
+    if let Err(e) = fs::rename(&temp, &target) {
+        let _ = fs::remove_file(&temp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn save_profile(
+    home: &Path,
+    name: &str,
+    replace: bool,
+    mut profile: Profile,
+) -> Result<Value> {
+    let name = name.trim();
+    validate_profile_name(name)?;
+    validate_profile(&mut profile)?;
+    let _lock = lock_profiles(home)?;
+    let mut map = profiles(home)?;
+    if replace {
+        ensure!(
+            map.contains_key(name),
+            "Profile no longer exists. Refresh and try again."
+        );
+    } else {
+        ensure!(
+            !map.contains_key(name),
+            "Profile already exists. Edit it or choose another name."
+        );
+    }
+    map.insert(name.to_string(), profile);
+    write_profiles(home, &map)?;
+    setup_info(home)
+}
+
+pub(crate) fn remove_profile(home: &Path, name: &str) -> Result<Value> {
+    let name = name.trim();
+    validate_profile_name(name)?;
+    let _lock = lock_profiles(home)?;
+    let mut map = profiles(home)?;
+    ensure!(map.remove(name).is_some(), "Profile not found.");
+    write_profiles(home, &map)?;
+    setup_info(home)
+}
+
+pub(crate) fn setup_info(home: &Path) -> Result<Value> {
+    let (map, profiles_error) = match profiles(home) {
+        Ok(m) => (m, None),
+        Err(e) => (BTreeMap::new(), Some(e.to_string())),
+    };
+    let mut env_status = BTreeMap::new();
+    for (name, p) in &map {
+        if let Some(var) = &p.api_key_env {
+            let present = env::var(var).ok().is_some_and(|v| !v.trim().is_empty());
+            env_status.insert(
+                name.clone(),
+                json!({"api_key_env": var, "present": present}),
+            );
+        }
+    }
+    let exe = env::current_exe().ok();
+    Ok(json!({
+        "exe": exe,
+        "home": home,
+        "profiles_path": home.join("profiles.toml"),
+        "profiles": map,
+        "profiles_error": profiles_error,
+        "env_status": env_status,
+        "platform": env::consts::OS,
+        "local_default": "One unauthenticated Quick chat request on loopback"
+    }))
 }
 
 impl Target {
@@ -338,6 +522,14 @@ pub fn resolve(
         p.name = "Custom benchmark".into();
     }
     p.provider = profile.provider.clone();
+    if spec.recipe.as_deref() == Some("automatic") {
+        if !spec.settings.contains_key("max_output") {
+            p.max_output = Some(512);
+        }
+        if !spec.settings.contains_key("logprobs") && p.tokenizer.is_empty() {
+            p.logprobs = p.provider == "OpenAI compatible";
+        }
+    }
     p.base_url = profile.base_url.clone();
     p.monitor = profile.monitor;
     p.prices = profile.prices.clone();
@@ -374,4 +566,65 @@ fn check_limits(profile: &Profile, preview: &Value, p: &Plan) -> Result<()> {
         "Profile spending limit exceeded"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_and_remove_profiles_preserve_existing_and_validate_inputs() {
+        let dir =
+            std::env::temp_dir().join(format!("inferbench-profile-test-{}", crate::engine::now()));
+        let sample = |url: &str, env_var: Option<&str>| Profile {
+            base_url: url.into(),
+            provider: "OpenAI compatible".into(),
+            models: vec![" model-a ".into(), "model-a".into()],
+            api_key_env: env_var.map(Into::into),
+            max_attempts: 10,
+            max_concurrency: 2,
+            max_tokens: 16000,
+            max_spend_usd: 0.,
+            prices: Price::default(),
+            monitor: false,
+        };
+        assert!(
+            save_profile(
+                &dir,
+                "bad name",
+                false,
+                sample("http://127.0.0.1:8000/v1", None)
+            )
+            .is_err()
+        );
+        assert!(
+            save_profile(
+                &dir,
+                "ok",
+                false,
+                sample("http://127.0.0.1:8000/v1", Some("sk-secret"))
+            )
+            .is_err()
+        );
+        let saved = save_profile(
+            &dir,
+            "alpha",
+            false,
+            sample("http://127.0.0.1:8000/v1", Some("TEST_VAR_NAME")),
+        )
+        .unwrap();
+        assert_eq!(saved["profiles"]["alpha"]["models"], json!(["model-a"]));
+        let second =
+            save_profile(&dir, "beta", false, sample("http://127.0.0.1:11434", None)).unwrap();
+        assert!(second["profiles"]["alpha"].is_object());
+        assert!(second["profiles"]["beta"].is_object());
+        assert_eq!(
+            second["env_status"]["alpha"]["api_key_env"],
+            "TEST_VAR_NAME"
+        );
+        let after = remove_profile(&dir, "alpha").unwrap();
+        assert!(after["profiles"].get("alpha").is_none());
+        assert!(after["profiles"]["beta"].is_object());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -41,6 +41,28 @@ impl Default for ExperimentPlan {
         }
     }
 }
+// Before the first miss, double the load. After a miss, bisect the
+// remaining untested interval. Index hi is exclusive.
+fn automatic_index(lo: usize, hi: usize, count: usize) -> usize {
+    if hi < count {
+        (lo + hi) / 2
+    } else if lo == 0 {
+        0
+    } else {
+        (2 * lo - 1).min(count - 1)
+    }
+}
+
+// Follow both possible branches for the preview. Each candidate is visited
+// once in this decision tree, even though execution takes only one path.
+fn automatic_budget(lo: usize, hi: usize, count: usize) -> usize {
+    if lo >= hi {
+        return 0;
+    }
+    let i = automatic_index(lo, hi, count);
+    1 + automatic_budget(lo, i, count).max(automatic_budget(i + 1, hi, count))
+}
+
 impl ExperimentPlan {
     pub fn trial_budget(&self, p: &Plan) -> usize {
         self.levels_per_target(p) * self.trials + self.hold_trials
@@ -48,6 +70,8 @@ impl ExperimentPlan {
     pub fn levels_per_target(&self, p: &Plan) -> usize {
         if self.search == "paired" {
             1
+        } else if self.search == "automatic" {
+            automatic_budget(0, p.levels.len(), p.levels.len())
         } else if self.search == "bayesian" && self.search_budget > 0 {
             self.search_budget
         } else {
@@ -80,7 +104,7 @@ impl ExperimentPlan {
         ensure!(
             matches!(
                 self.search.as_str(),
-                "grid" | "paired" | "adaptive" | "bayesian"
+                "grid" | "paired" | "adaptive" | "bayesian" | "automatic"
             ),
             "Unknown search strategy"
         );
@@ -96,10 +120,24 @@ impl ExperimentPlan {
         ensure!(
             self.hold_trials == 0
                 || (self.hold_trials <= 100
-                    && matches!(self.search.as_str(), "adaptive" | "bayesian")),
-            "Use up to 100 confirmation trials with adaptive or Bayesian search"
+                    && matches!(self.search.as_str(), "adaptive" | "bayesian" | "automatic")),
+            "Use up to 100 confirmation trials with automatic, adaptive or Bayesian search"
         );
-        if matches!(self.search.as_str(), "adaptive" | "bayesian") {
+        if self.search == "automatic" {
+            ensure!(
+                self.hold_trials > 0
+                    && self.min_pass_pct > 0.
+                    && p.levels.iter().copied().eq(1..=p.levels.len())
+                    && p.lengths.len() == 1
+                    && p.duration > 0
+                    && p.max_output.is_some()
+                    && p.warmup > 0
+                    && p.requests >= 2
+                    && p.routes.is_empty(),
+                "Automatic search needs consecutive levels from 1, a single endpoint and input length, a warm-up, positive pass target, confirmation, duration and completion cap"
+            );
+        }
+        if matches!(self.search.as_str(), "adaptive" | "bayesian" | "automatic") {
             ensure!(
                 p.levels.windows(2).all(|w| w[0] < w[1])
                     && p.levels.len() > 1
@@ -288,10 +326,18 @@ impl Job {
         for (li, &target) in p.lengths.iter().enumerate() {
             let mut observations = vec![];
             let mut best = 0;
-            let (mut lo, mut hi) = (0, x.levels_per_target(p));
+            let (mut lo, mut hi) = (
+                0,
+                if x.search == "automatic" {
+                    p.levels.len()
+                } else {
+                    x.levels_per_target(p)
+                },
+            );
             while lo < hi {
                 let idx = match x.search.as_str() {
                     "paired" => li,
+                    "automatic" => automatic_index(lo, hi, p.levels.len()),
                     "adaptive" => {
                         if lo == 0 {
                             0
@@ -332,7 +378,7 @@ impl Job {
                 }
                 match x.search.as_str() {
                     "paired" => break,
-                    "adaptive" => {
+                    "adaptive" | "automatic" => {
                         if pass {
                             lo = idx + 1
                         } else {
@@ -467,6 +513,28 @@ pub fn annotate(report: &mut Value, p: &Plan) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_preview_bounds_every_threshold() {
+        for count in 2..=64 {
+            let mut longest = 0;
+            for threshold in 0..=count {
+                let (mut lo, mut hi, mut visits) = (0, count, 0);
+                while lo < hi {
+                    let i = automatic_index(lo, hi, count);
+                    assert!((lo..hi).contains(&i));
+                    visits += 1;
+                    if i < threshold {
+                        lo = i + 1;
+                    } else {
+                        hi = i;
+                    }
+                }
+                assert_eq!(lo, threshold);
+                longest = longest.max(visits);
+            }
+            assert_eq!(automatic_budget(0, count, count), longest);
+        }
+    }
     #[test]
     fn intervals_and_search() {
         assert!(estimate(&[1.])["low"].is_null());

@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Activity, Gauge, Timer, Zap } from 'lucide-react'
-import { Chart, Panel, Table, Metrics } from './charts'
+import { Chart, Panel, DetailsPanel, Table, Metrics } from './charts'
 import { Select } from './controls'
 import { dist, num, known, stats, type Run, type Row } from './data'
 
@@ -186,9 +186,10 @@ export function StreamingReport({ r }: { r: Run }) {
           />
         </Panel>
       </div>
-      <Panel
+      <DetailsPanel
         title="Streaming analysis"
-        subtitle="One observation per successful measured reply with the relevant data"
+        summaryLabel="View details"
+        info="One observation per successful measured reply. Token differences subtract local counts from provider usage."
       >
         <Table
           heads={['Metric', 'Samples', 'Mean', 'P50', 'P95', 'P99', 'Max']}
@@ -197,12 +198,7 @@ export function StreamingReport({ r }: { r: Run }) {
             return [label, d.count, ...[d.mean, d.p50, d.p95, d.p99, d.max].map((n) => num(n, 3))]
           })}
         />
-        <p>
-          First generated can include reasoning. A single chunk can contain multiple tokens. Open a
-          request to inspect its chunk intervals and any verified token intervals. Token differences
-          subtract local counts from reported counts. Input differences can include chat formatting.
-        </p>
-      </Panel>
+      </DetailsPanel>
     </>
   )
 }

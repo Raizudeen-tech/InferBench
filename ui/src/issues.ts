@@ -35,7 +35,7 @@ export function cause(row: Row) {
         (limit && row.completion_tokens === limit
           ? 'The ' +
             limit +
-            '-token output limit was reached. Clear or raise Max output tokens in Advanced settings.'
+            '-token output limit was reached. Clear or raise Max output tokens in Limits.'
           : 'The server reported a length limit. Check its generation limits and remaining context space.'),
     ]
   }
@@ -63,12 +63,12 @@ export function cause(row: Row) {
       (sawReasoning(row)
         ? 'The model was sending reasoning. '
         : 'The server sent events without visible text. ') +
-        'Check the request timeout in Load & limits or reduce reasoning effort if supported.',
+        'Check the request timeout in Limits or reduce reasoning effort if supported.',
     ]
   if (row.status === 'timeout')
     return [
       code === 'read_timeout' ? 'Response timed out' : 'Request timed out',
-      'Check the model server load or raise the timeout under Load & limits.',
+      'Check the model server load or raise the timeout under Limits.',
     ]
   if (code === 'connect' || code === 'send')
     return ['Connection failed', 'Verify the API base URL and that the model server is reachable.']

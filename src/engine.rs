@@ -59,6 +59,12 @@ pub fn recipes() -> Value {
         "long_context": {"name":"Long context","description":"Retrieve a passcode from the middle of a 100,000-token input.","settings":{"levels":[1],"requests":1,"lengths":[100000],"mode":"retention","depth":50}},
         "latency": {"name":"Latency","description":"Measure sequential replies after one warm-up.","settings":{"levels":[1],"requests":20,"warmup":1,"lengths":[512],"mode":"unique"}},
         "capacity": {"name":"Capacity","description":"Compare concurrency 1, 2 and 4 with a warm-up at each level.","settings":{"levels":[1,2,4],"requests":20,"warmup":1,"lengths":[512],"mode":"unique"}},
+        "automatic": {"name":"Auto capacity","description":"Raise concurrency gradually, refine the boundary and confirm the highest passing level.","settings":{
+            "levels":[1,2,3,4,5,6,7,8],"requests":20,"warmup":1,"lengths":[512],"mode":"unique",
+            "stream":true,"usage":true,"duration":600,"ttft":2000,"tpot":50,
+            "traffic":{"failure_limit":3},
+            "experiment":{"search":"automatic","hold_trials":1,"vary_seed":true,"min_pass_pct":95,"max_error_pct":1}
+        }},
         "cache": {"name":"Cache reuse","description":"Replay one prompt and check reported cache reads.","settings":{"levels":[1],"requests":5,"lengths":[2048],"mode":"identical"}}
     })
 }
@@ -94,9 +100,13 @@ pub async fn models(p: &Plan) -> Result<Value> {
     model_list(p, Duration::from_secs(10)).await
 }
 async fn model_list(p: &Plan, timeout: Duration) -> Result<Value> {
-    let url = p
-        .url()?
-        .join(if p.ollama() { "tags" } else { "../models" })?;
+    let url = p.url()?.join(if p.ollama() {
+        "tags"
+    } else if crate::providers::suffix(p).is_some() {
+        "models"
+    } else {
+        "../models"
+    })?;
     let mut response = p
         .client()?
         .get(url)

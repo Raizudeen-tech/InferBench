@@ -25,6 +25,7 @@ test('Studio experiments and v3 reports', { timeout: 90000 }, async (t) => {
   const controls = []
   let scrapes = 0
   let capacityIndex = 0
+  let autoIndex = 0
   const fixture = createServer(async (req, res) => {
     if (['/health', '/start_profile', '/stop_profile', '/reset_prefix_cache'].includes(req.url)) {
       controls.push(req.method + ' ' + req.url)
@@ -41,6 +42,10 @@ test('Studio experiments and v3 reports', { timeout: 90000 }, async (t) => {
     for await (const chunk of req) bytes += chunk
     const b = JSON.parse(bytes)
     calls.push(b)
+    if (b.model === 'auto-boundary' && Math.floor(autoIndex++ / 5) === 2) {
+      res.writeHead(429)
+      return res.end()
+    }
     // In the bounded search the first group passes, the second fails
     // and the third passes. The outcome never depends on host speed.
     if (b.model === 'boundary' && Math.floor(capacityIndex++ / 4) === 1) {
@@ -220,6 +225,31 @@ test('Studio experiments and v3 reports', { timeout: 90000 }, async (t) => {
       assert.notDeepEqual(calls[9], calls[11])
     },
   )
+
+  await t.test('automatic search ramps, refines, confirms and rejects missing evidence', async () => {
+    const { applyRecipe, draftIssue, capacityAdvice } = await import('../ui/src/data.ts')
+    const { recipes } = await api('bootstrap')
+    const draft = applyRecipe({...defaults, ...plan}, recipes.automatic)
+    assert.equal(draftIssue(draft), null)
+    assert.equal((await api('preview', draft)).attempts, 147)
+    const spec = {...draft, model: 'auto-boundary', levels: [1,2,3,4], requests: 4,
+      traffic: {failure_limit: 0}, ttft: 10000, tpot: 10000}
+    assert.equal((await api('preview', spec)).attempts, 25)
+    const result = await run(spec)
+    assert.deepEqual(result.experiment.groups.map(g => g.concurrency), [1,2,4,3,3])
+    assert.equal(result.experiment.capacity[0].concurrency, 3)
+    assert.match(capacityAdvice(result), /Confirmed 3 concurrent/)
+    const opaque = await run({...spec, model:'opaque'})
+    assert.equal(opaque.experiment.groups.length, 1)
+    assert.match(capacityAdvice(opaque), /Missing token timings/)
+    autoIndex = 0
+    const stopped = await run({...spec, traffic:{failure_limit: 1}})
+    assert.equal(stopped.state, 'limited')
+    assert.equal(stopped.experiment.capacity[0].concurrency, null)
+    assert.match(capacityAdvice(stopped), /No confirmed capacity/)
+    await assert.rejects(api('preview', {...spec, duration:0}), /Automatic search/)
+    await assert.rejects(api('preview', {...spec, levels:[1,4]}), /consecutive/)
+  })
 
   await t.test('convergence terminates at the first qualifying trial boundary', async () => {
     const r = await run({

@@ -6,6 +6,7 @@ description = "Measure streaming LLM inference latency and throughput"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }

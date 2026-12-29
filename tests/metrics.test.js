@@ -152,3 +152,66 @@ test("Studio sample round-trips as v2 and all attempts are accounted for", async
   assert.ok(levels.every(g => g.good <= g.rps));
   assert.ok(bestGroup(levels).good > 0);
 });
+
+test("scaling throughput excludes other concurrency levels and keeps missing usage unknown", async () => {
+  const { groups, scalingRate } = await studio;
+  const row = (group, concurrency, start_ms, output_tokens) => ({
+    ...request, phase: "measure", group, concurrency, start_ms, end_ms: start_ms + 1000, output_tokens,
+  });
+  const rows = [row(1, 1, 0, 10), row(2, 2, 1000, 50), row(3, 1, 2000, 20)];
+  const rate = () => scalingRate(groups(rows, {}).filter(g => g.level === 1));
+  assert.equal(rate(), 15);
+  rows[2].output_tokens = null;
+  assert.equal(rate(), null);
+});
+
+test("cumulative costs stop at missing usage and preserve legitimate zeroes", async () => {
+  const { cumulativeCost } = await studio;
+  const cost = total => ({ cost: { total } });
+  assert.deepEqual(cumulativeCost([cost(0), cost(2), {}, cost(4)]), [0, 2, null, null]);
+  assert.deepEqual(cumulativeCost([cost(null), cost(1)]), [null, null]);
+});
+
+test("first-launch sample has consistent timing phases and totals", async () => {
+  const { dashboardSample, stats } = await studio;
+  const run = dashboardSample({ prices: {}, ttft: 500, tpot: 40 });
+  assert.equal(run.state, "sample");
+  assert.equal(run.id, 0);
+  assert.equal(run.preview.measured, run.rows.length);
+  const summary = stats(run.rows, run.plan);
+  assert.equal(summary.ok.length, run.rows.length);
+  assert.equal(summary.out, run.tokens);
+  for (const r of run.rows) {
+    assert.equal(r.first_byte_ms - r.start_ms, r.ttfb);
+    assert.equal(r.first_ms - r.start_ms, r.ttft);
+    assert.ok(r.first_byte_ms <= r.first_ms && r.first_ms <= r.last_ms && r.last_ms <= r.end_ms);
+    assert.equal(r.end_ms - r.start_ms, r.latency);
+  }
+});
+
+test("Dashboard follows the accepted benchmark through live updates and completion", async () => {
+  const { dashboardView } = await studio;
+  const previous = { id: 1, state: "completed" };
+  const live = { id: 2, state: "running" };
+  assert.deepEqual(dashboardView(previous, null, 2), { run: null, starting: true, monitoring: false });
+  assert.deepEqual(dashboardView(live, null, 2), { run: live, starting: false, monitoring: true });
+  for (const state of ["paused", "stopping", "ending"]) {
+    assert.equal(dashboardView({ ...live, state }, null, null).monitoring, true);
+  }
+  for (const state of ["completed", "failed", "limited", "stopped"]) {
+    const done = { ...live, state };
+    assert.deepEqual(dashboardView(done, null, null), { run: done, starting: false, monitoring: false });
+  }
+});
+
+test("Dashboard keeps opened reports separate from the active run and its controls", async () => {
+  const { dashboardView } = await studio;
+  const current = { id: 5, state: "running" };
+  const imported = { ...current, detail: "snapshot" };
+  const view = dashboardView(current, imported, null);
+  assert.equal(view.run, imported);
+  assert.equal(view.monitoring, false);
+  assert.equal(dashboardView(current, null, null).run, current);
+  assert.equal(dashboardView({ ...current, state: "completed" }, imported, null).run, imported);
+  assert.equal(dashboardView(null, null, null).run, null);
+});

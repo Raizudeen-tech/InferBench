@@ -219,8 +219,17 @@ export const loads: Opts = {
   soak: 'Soak test',
   stress: 'Stress sweep',
 }
-export const active = (r?: Run | null) =>
+export const active = (r?: Pick<Run, 'state'> | null) =>
   !!r && ['running', 'paused', 'stopping', 'ending'].includes(r.state)
+
+// An explicitly opened report stays read-only even if its JSON says "running".
+// Wait for the first event of a newly accepted run instead of flashing the previous result.
+export function dashboardView(current: Run | null, selected: Run | null, startingId: number | null) {
+  const starting = startingId !== null && current?.id !== startingId
+  const run = selected ?? (starting ? null : current)
+  const monitoring = !selected && active(run)
+  return { run, starting, monitoring }
+}
 
 // Recipes replace the traffic pattern, independent of the previous draft.
 // Keep the user's endpoint, generation cap, pricing and dispatch budgets.
@@ -239,7 +248,6 @@ export function applyRecipe(p: Plan, recipe: Recipe): Plan {
     load: 'concurrency',
     warmup: 0,
     retries: 0,
-    duration: 0,
     rps: 1,
     ramp: 10,
     burst: 4,
@@ -258,6 +266,15 @@ export function applyRecipe(p: Plan, recipe: Recipe): Plan {
     extra: '',
     redacted: false,
     ...recipe.settings,
+    duration: recipe.settings.experiment?.search === 'automatic'
+      ? (p.duration > 0 ? Math.min(p.duration, 600) : 600)
+      : recipe.settings.duration ?? 0,
+    ...(recipe.settings.experiment?.search === 'automatic'
+      ? {
+          max_output: Math.min(p.max_output ?? 512, 512),
+          logprobs: !p.tokenizer && ['OpenAI compatible', 'LM Studio', 'vLLM', 'Completions'].includes(p.provider),
+        }
+      : p.experiment?.search === 'automatic' ? {logprobs: false} : {}),
   }
 }
 
@@ -355,6 +372,14 @@ export function draftIssue(p: Plan): DraftIssue | null {
     }
   }
   const x = p.experiment
+  if (x?.search === 'automatic') {
+    if (p.lengths.length !== 1) return issue('lengths', 'Use one input size for Auto capacity.')
+    if (p.levels.some((v, i) => v !== i + 1))
+      return issue('levels', 'Auto capacity tests consecutive levels from 1 to the maximum.')
+    if (!p.max_output) return issue('max_output', 'Set a completion cap for Auto capacity.')
+    if (!p.duration || !p.warmup || !x.hold_trials || (x.min_pass_pct ?? 95) <= 0)
+      return issue('experiment', 'Set a positive duration, warm-up count, passing percentage and confirmation count.')
+  }
   if (p.continuous_usage && (!p.usage || !p.stream || p.provider !== 'OpenAI compatible'))
     return issue(
       'experiment',
@@ -363,11 +388,11 @@ export function draftIssue(p: Plan): DraftIssue | null {
     )
   if (
     x?.hold_trials &&
-    (!integer(x.hold_trials, 1, 100) || !['adaptive', 'bayesian'].includes(x.search ?? ''))
+    (!integer(x.hold_trials, 1, 100) || !['adaptive', 'bayesian', 'automatic'].includes(x.search ?? ''))
   )
     return issue(
       'experiment',
-      'Use up to 100 confirmation trials with adaptive or Bayesian search.',
+      'Use up to 100 confirmation trials with automatic, adaptive or Bayesian search.',
       4,
     )
   const trials = x?.trials ?? 1
@@ -387,7 +412,7 @@ export function draftIssue(p: Plan): DraftIssue | null {
       'Paired sweeps need the same number of input lengths and concurrency levels.',
       4,
     )
-  if (x?.search === 'adaptive' || x?.search === 'bayesian') {
+  if (x?.search === 'adaptive' || x?.search === 'bayesian' || x?.search === 'automatic') {
     if (
       !p.stream ||
       !['unique', 'sweep', 'static'].includes(p.mode) ||
@@ -598,6 +623,30 @@ export function comparisonWarnings(a: Run, b: Run): string[] {
   return warnings
 }
 
+export function capacityAdvice(r: Run) {
+  if (r.plan.experiment?.search !== 'automatic' || active(r)) return null
+  const groups = r.experiment?.groups ?? []
+  const hold = groups.find(g => g.hold)
+  const level = r.experiment?.capacity?.[0]?.concurrency
+  const missed = groups.filter(g => !g.qualified && !g.hold).map(g => g.concurrency)
+  const trials = groups.flatMap(g => g.trials ?? [])
+  if (r.state !== 'completed')
+    return 'No confirmed capacity. ' + (r.detail || r.state) + '. Review stop limits and failed requests before retrying.'
+  if (level && hold?.qualified && hold.concurrency === level) {
+    const boundary = missed.length
+      ? ' The lowest unsuccessful level was ' + Math.min(...missed) + '.'
+      : ' This was the configured ceiling. Higher levels were not tested.'
+    return 'Confirmed ' + level + ' concurrent ' + (level === 1 ? 'request' : 'requests') +
+      ' for this workload.' + boundary + ' Validate with representative traffic before sizing production.'
+  }
+  if (trials.some(t => t.unknown > 0))
+    return 'No confirmed capacity. Missing token timings. Use streaming with per-chunk counts, logprobs or a matching tokenizer and allow multi-token replies.'
+  if (hold) return 'Confirmation failed. Repeat at a lower maximum and inspect the confirmation trial in Experiment.'
+  if (trials.some(t => t.error_pct > 0))
+    return 'No confirmed capacity. Inspect failed requests and verify one Quick chat before increasing load.'
+  return 'No confirmed capacity. Inspect first-token and per-token latency at concurrency 1 against your targets.'
+}
+
 export function explainResults(
   r: Run,
   s: ReturnType<typeof stats>,
@@ -606,6 +655,10 @@ export function explainResults(
   const ok = s.ok.length,
     total = s.r.length
   const notes: string[] = []
+  if (r.plan.experiment?.search === 'automatic') {
+    return active(r) ? 'Testing within your limits. Confirmation runs only after a passing level.' :
+      'Open Experiment for each level’s pass rate, errors and confirmation. Small trials give exploratory tail latency.'
+  }
   if (r.rows.some((row) => row.phase === 'drop'))
     notes.push(
       'Some scheduled arrivals were dropped. Success rate covers dispatched measurements. Open Experiment for offered traffic and dropped counts.',
@@ -870,6 +923,23 @@ export function groups(rows: Row[], p: Plan) {
       ...stats(records, p),
     }))
 }
+// A sweep can interleave other levels between two groups at the same concurrency.
+export function scalingRate(matching: ReturnType<typeof groups>) {
+  const measured = matching.filter((g) => g.r.length)
+  const seconds = sum(measured, (g) => g.seconds)
+  const tokens = known(measured, (g) => g.out)
+  return seconds > 0 && tokens != null ? tokens / seconds : null
+}
+
+export function cumulativeCost(rows: Row[]) {
+  let total: number | null = 0
+  return rows.map((row): number | null => {
+    const cost = row.cost?.total
+    total = total != null && Number.isFinite(cost) ? total + cost : null
+    return total
+  })
+}
+
 export function bestGroup(all: ReturnType<typeof groups>) {
   return all.reduce<(typeof all)[number] | undefined>(
     (best, group) => ((group.good ?? 0) > (best?.good ?? 0) ? group : best),
@@ -1023,6 +1093,44 @@ export function demo(defaults: Plan): Run {
     hourly: 0,
   }
 }
+
+// Short simulated run for first launch. Timings are offsets in milliseconds.
+export function dashboardSample(defaults: Plan): Run {
+  const sample = demo(defaults)
+  const starts = [0, 94, 206, 301, 426, 518, 624, 785, 882, 1040, 1115, 1220]
+  const rows: Row[] = starts.map((start_ms, i) => {
+    const source = sample.rows[i]
+    const ttfb = [96, 71, 83, 65, 127, 51, 78, 94, 115, 86, 65, 90][i]
+    const ttft = ttfb + [26, 15, 49, 20, 33, 27, 47, 34, 21, 19, 32, 17][i]
+    const generation = [244, 314, 187, 255, 453, 312, 221, 295, 319, 233, 375, 280][i]
+    const latency = ttft + generation + 18 + (i % 4) * 5
+    return {
+      ...source,
+      start_ms,
+      ttfb,
+      ttft,
+      latency,
+      concurrency: 6,
+      first_byte_ms: start_ms + ttfb,
+      first_ms: start_ms + ttft,
+      last_ms: start_ms + ttft + generation,
+      end_ms: start_ms + latency,
+      tpot: generation / (source.output_tokens - 1),
+      first_chunk_tokens: 1,
+      longest_gap_ms: (generation * 1.6) / (source.output_tokens - 1),
+    }
+  })
+  return {
+    ...sample,
+    rows,
+    plan: { ...sample.plan, name: 'Benchmark overview', levels: [6], requests: rows.length },
+    elapsed: Math.max(...rows.map((row) => row.end_ms)) / 1000,
+    preview: { measured: rows.length },
+    tokens: rows.reduce((sum, row) => sum + row.output_tokens, 0),
+    spend: rows.reduce((sum, row) => sum + row.cost.total, 0),
+  }
+}
+
 const statuses = ['ok', 'timeout', 'rate_limit', 'http_error', 'stream_error', 'empty', 'cancelled']
 const positive = (v: number) => Number.isSafeInteger(v) && v > 0
 const time = (v: number) => Number.isFinite(v) && v >= 0

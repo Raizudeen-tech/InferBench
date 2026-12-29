@@ -45,7 +45,7 @@ async fn guard(req: Request, next: Next) -> Response {
     let mut r = next.run(req).await;
     let h = r.headers_mut();
     h.insert("x-content-type-options", "nosniff".parse().unwrap());
-    h.insert("content-security-policy","default-src 'self'; frame-ancestors 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; base-uri 'none'; object-src 'none'".parse().unwrap());
+    h.insert("content-security-policy","default-src 'self'; frame-ancestors 'none'; img-src 'self' data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; base-uri 'none'; object-src 'none'".parse().unwrap());
     h.insert("cache-control", "no-store".parse().unwrap());
     r
 }
@@ -172,6 +172,46 @@ async fn agent_report(Path(id): Path<u64>) -> Api {
         .map(Json)
         .map_err(|_| bad("No saved agent report for this run"))
 }
+async fn agent_setup() -> Api {
+    crate::agent::studio_setup().map(Json).map_err(bad)
+}
+async fn agent_doctor() -> Api {
+    crate::agent::studio_doctor().await.map(Json).map_err(bad)
+}
+async fn agent_profile(Json(v): Json<Value>) -> Api {
+    let name = v["name"]
+        .as_str()
+        .ok_or_else(|| bad("Missing profile name"))?;
+    let profile = v.get("profile").cloned().unwrap_or(Value::Null);
+    let name = name.to_owned();
+    let replace = v["replace"].as_bool().unwrap_or(false);
+    tokio::task::spawn_blocking(move || crate::agent::studio_save_profile(&name, replace, profile))
+        .await
+        .map_err(bad)?
+        .map(Json)
+        .map_err(bad)
+}
+async fn agent_profile_remove(Json(v): Json<Value>) -> Api {
+    let name = v["name"]
+        .as_str()
+        .ok_or_else(|| bad("Missing profile name"))?;
+    let name = name.to_owned();
+    tokio::task::spawn_blocking(move || crate::agent::studio_remove_profile(&name))
+        .await
+        .map_err(bad)?
+        .map(Json)
+        .map_err(bad)
+}
+async fn agent_control(Json(v): Json<Value>) -> Api {
+    let id = v["id"].as_u64().ok_or_else(|| bad("Missing run ID"))?;
+    let action = v["action"]
+        .as_str()
+        .ok_or_else(|| bad("Missing control action"))?;
+    crate::agent::studio_control(id, action)
+        .await
+        .map(Json)
+        .map_err(bad)
+}
 async fn preview(State(s): App, Json(mut p): Json<Plan>) -> Api {
     Ok(Json(engine::prepare(&s.dir, &mut p).map_err(bad)?.0))
 }
@@ -233,11 +273,48 @@ async fn events(State(s): App, Query(c): Query<Cursor>) -> impl IntoResponse {
         },
     ))
 }
-pub async fn serve(port: u16, data_dir: PathBuf) -> anyhow::Result<()> {
+pub async fn serve(port: u16, data_dir: PathBuf, container: bool) -> anyhow::Result<()> {
     let state = engine::open(&data_dir, false)?;
-    let app = router(state);
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    println!("InferBench dashboard http://{}/", listener.local_addr()?);
+    let mut app = router(state);
+    let bind = if container { "0.0.0.0" } else { "127.0.0.1" };
+    let listener = tokio::net::TcpListener::bind((bind, port)).await?;
+    if container {
+        // Port publishing does not isolate the listener from other containers.
+        // Protect every route, including assets and server-sent events.
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut bytes = [0u8; 24];
+        getrandom::fill(&mut bytes)
+            .map_err(|_| anyhow::anyhow!("System randomness unavailable"))?;
+        let password = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let auth = format!(
+            "Basic {}",
+            STANDARD.encode(format!("inferbench:{password}"))
+        );
+        app = app.layer(middleware::from_fn(move |req: Request, next: Next| {
+            let valid = req
+                .headers()
+                .get("authorization")
+                .is_some_and(|h| h == auth.as_str());
+            async move {
+                if !valid {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        [
+                            ("www-authenticate", "Basic realm=\"InferBench\""),
+                            ("cache-control", "no-store"),
+                        ],
+                    )
+                        .into_response();
+                }
+                next.run(req).await
+            }
+        }));
+        println!("Container login: inferbench  Password: {password}");
+    }
+    println!(
+        "InferBench dashboard http://127.0.0.1:{}/",
+        listener.local_addr()?.port()
+    );
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -270,9 +347,15 @@ pub fn router(state: Arc<Studio>) -> Router {
         app.route("/api/progress", get(progress))
     } else {
         app.route("/api/bootstrap", get(bootstrap))
+            .route("/api/gateway", post(crate::gateway::studio))
             .route("/api/discover", post(discover))
             .route("/api/agent-history", post(agent_history))
             .route("/api/agent-report/{id}", get(agent_report))
+            .route("/api/agent-setup", get(agent_setup))
+            .route("/api/agent-doctor", post(agent_doctor))
+            .route("/api/agent-profile", post(agent_profile))
+            .route("/api/agent-profile-remove", post(agent_profile_remove))
+            .route("/api/agent-control", post(agent_control))
             .route("/api/report/{id}", get(report))
             .route("/api/preview", post(preview))
             .route("/api/models", post(models))

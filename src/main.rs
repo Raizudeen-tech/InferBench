@@ -4,6 +4,7 @@ mod config;
 mod dataset;
 mod engine;
 mod experiment;
+mod gateway;
 mod hooks;
 mod lab;
 mod metrics;
@@ -36,6 +37,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Serve a local inference gateway or connect a replica to a coordinator.
+    Gateway(gateway::Args),
     /// Verify local storage, dashboard assets and a built-in loopback benchmark.
     Doctor,
     /// Validate or run a Studio experiment from local JSON. Use --dry-run to inspect the maximum work.
@@ -67,6 +70,9 @@ enum Command {
     Worker { preview_id: String },
     /// Open the local benchmark API and interactive dashboard.
     Serve {
+        /// Bind inside Docker with a random password. Publish only on host loopback.
+        #[arg(long)]
+        container: bool,
         #[arg(long, default_value_t = 8080)]
         port: u16,
         #[arg(long, default_value = "runs")]
@@ -125,6 +131,7 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().command {
+        Command::Gateway(args) => gateway::run(args).await?,
         Command::Doctor => agent::cli("doctor", "{}").await,
         Command::Experiment(args) => commands::experiment(args).await?,
         Command::Suite(args) => suite::run(args).await?,
@@ -137,7 +144,11 @@ async fn main() -> Result<()> {
         } => agent::cli(&operation, &input).await,
         Command::Mcp => agent::mcp().await?,
         Command::Worker { preview_id } => agent::worker::run(preview_id).await,
-        Command::Serve { port, data_dir } => server::serve(port, data_dir).await?,
+        Command::Serve {
+            port,
+            data_dir,
+            container,
+        } => server::serve(port, data_dir, container).await?,
         Command::View { report, out } => {
             let path = out.unwrap_or_else(|| report.with_extension("html"));
             output::prepare(&path)?;

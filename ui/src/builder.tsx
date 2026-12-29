@@ -14,6 +14,7 @@ const searches = {
   grid: 'All combinations',
   paired: 'Pair lengths with levels',
   adaptive: 'Adaptive search',
+  automatic: 'Auto capacity',
   bayesian: 'Bayesian search',
 }
 export function workloadSummary(p: Plan) {
@@ -47,7 +48,8 @@ export function ExperimentBuilder({
   p,
   change,
   notify,
-}: Builder & { notify: (text: string) => void }) {
+  autoCapacity,
+}: Builder & { notify: (text: string) => void; autoCapacity: () => void }) {
   const e = p.experiment ?? {}
   const d = p.dataset ?? {}
   const edit = (patch: Partial<Experiment>) =>
@@ -93,11 +95,11 @@ export function ExperimentBuilder({
     <>
       <h2>Experiment builder</h2>
       <div className="grid">
-        <Field label="Search strategy" hint="Set concurrency levels in Load & limits.">
+        <Field label="Search strategy" hint="Set concurrency levels in Workload.">
           <Select
             options={searches}
             value={e.search ?? 'grid'}
-            set={(search) => edit({ search, search_budget: 0, hold_trials: 0 })}
+            set={(search) => search === 'automatic' ? autoCapacity() : edit({ search, search_budget: 0, hold_trials: 0 })}
           />
         </Field>
         {e.search === 'bayesian' &&
@@ -108,7 +110,7 @@ export function ExperimentBuilder({
             '0 tests every selected concurrency.',
           )}
         {field('trials', 'Trials per group', 1, 'Each trial includes its own warm-up.')}
-        {(e.search === 'adaptive' || e.search === 'bayesian') &&
+        {(e.search === 'adaptive' || e.search === 'bayesian' || e.search === 'automatic') &&
           field(
             'hold_trials',
             'Confirmation trials',
@@ -213,7 +215,7 @@ export function ExperimentBuilder({
         {field('latency_ms', 'End-to-end limit (ms)', null)}
         <div className="note">
           First visible token ≤ {num(p.ttft)} ms · per output token ≤ {num(p.tpot)} ms. Change these
-          targets in Load & limits.
+          targets in Limits.
         </div>
       </div>
       <details className="advanced-box">
@@ -382,7 +384,7 @@ export function ExperimentBuilder({
             {checked('wrap', 'Cycle through records if the request count exceeds the dataset')}
             <small className="wide">
               Warm-up and measurement each start at the first record. Edit requests per group in
-              Load & limits.
+              Limits.
             </small>
             <small className="wide">
               For OpenAI-compatible chat, use inline image_url data URLs or base64 input_audio in

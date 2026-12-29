@@ -430,6 +430,16 @@ test(
     })
     assert.equal(proposal.attempts, 6)
     assert.equal(proposal.plan.warmup, 1)
+    assert.equal((await error('preview_benchmark', {
+      ...profile, recipe: 'automatic', settings: { levels: [1, 2], requests: 2 },
+    })).code, 'limit_exceeded')
+    approve(env, base_url, 9)
+    const auto = await call('preview_benchmark', {
+      ...profile, recipe: 'automatic', settings: { levels: [1, 2], requests: 2 },
+    })
+    assert.equal(auto.attempts, 9)
+    assert.equal(auto.max_output, 512)
+    assert.equal(auto.plan.logprobs, true)
     assert.equal(calls.length, 0)
     const invalidStart = await error('start_benchmark', { preview_id: '0'.repeat(32) })
     assert.equal(invalidStart.code, 'preview_invalid')
@@ -672,5 +682,154 @@ test(
     const refreshed = await call('get_run', { id })
     assert.deepEqual(refreshed.summary, restored.summary)
     assert.deepEqual(refreshed.artifacts, restored.artifacts)
+  },
+)
+
+test(
+  'Studio agent setup APIs manage profiles, run doctor, and control active agent runs',
+  { timeout: 60000 },
+  async (t) => {
+    const env = workspace()
+    const { base_url } = await fixture(t)
+    const dir = fs.mkdtempSync(path.resolve('target', 'studio-agent-ui-'))
+    const child = spawn(bin, ['serve', '--port', '0', '--data-dir', dir], {
+      env,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'inherit'],
+    })
+    t.after(() => child.kill())
+    const url = String((await once(child.stdout, 'data'))[0]).match(/http:\/\/\S+/)[0] + 'api/'
+    const post = (route, body = {}) =>
+      fetch(url + route, {
+        method: 'POST',
+        headers: { 'x-inferbench': '1', 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+
+    // Setup info returns paths and empty profiles without creating studio.sqlite3.
+    const initial = await (await fetch(url + 'agent-setup')).json()
+    assert.equal(initial.home, env.INFERBENCH_HOME)
+    assert.ok(initial.exe)
+    assert.deepEqual(initial.profiles, {})
+    assert.equal(fs.existsSync(path.join(env.INFERBENCH_HOME, 'studio.sqlite3')), false)
+
+    // CSRF guard rejects POST without x-inferbench header.
+    assert.equal((await fetch(url + 'agent-doctor', { method: 'POST' })).status, 403)
+
+    // Reject secret-looking env names and invalid profile names.
+    const badEnv = await post('agent-profile', {
+      name: 'bad',
+      profile: {
+        base_url,
+        provider: 'OpenAI compatible',
+        models: ['slow'],
+        api_key_env: 'sk-12345',
+        max_attempts: 4,
+        max_concurrency: 1,
+        max_tokens: 16000,
+      },
+    })
+    assert.equal(badEnv.status, 400)
+
+    // Save a profile and ensure env_status reveals only presence, never the value.
+    const savedRes = await post('agent-profile', {
+      name: 'lab',
+      profile: {
+        base_url,
+        provider: 'OpenAI compatible',
+        models: ['slow'],
+        api_key_env: 'TEST_BENCH_KEY',
+        max_attempts: 4,
+        max_concurrency: 2,
+        max_tokens: 32000,
+      },
+    })
+    assert.equal(savedRes.status, 200)
+    const saved = await savedRes.json()
+    assert.equal(saved.env_status.lab.present, true)
+    assert.doesNotMatch(JSON.stringify(saved), /fixture-only-key/)
+
+    const profile = saved.profiles.lab
+    const changed = { ...profile, max_concurrency: 1 }
+    const duplicate = await post('agent-profile', { name: 'lab', profile: changed })
+    assert.equal(duplicate.status, 400)
+    assert.match(await duplicate.text(), /already exists/)
+    const setup = async () => (await fetch(url + 'agent-setup')).json()
+    assert.equal((await setup()).profiles.lab.max_concurrency, 2)
+    const replacement = await post('agent-profile', { name: 'lab', profile: changed, replace: true })
+    assert.equal(replacement.status, 200)
+    assert.equal((await replacement.json()).profiles.lab.max_concurrency, 1)
+
+    for (const enabled of [false, true]) {
+      const invalid = await post('agent-profile', {
+        name: 'lab',
+        replace: true,
+        profile: { ...changed, max_spend_usd: 1, prices: { enabled } },
+      })
+      assert.equal(invalid.status, 400)
+      assert.match(await invalid.text(), /nonzero prices/)
+    }
+    assert.equal((await setup()).profiles.lab.max_spend_usd, 0)
+
+    // Independent writers must preserve every unrelated approval and removal.
+    const names = Array.from({ length: 8 }, (_, i) => 'concurrent-' + i)
+    const writes = await Promise.all(names.map((name) =>
+      post('agent-profile', {
+        name,
+        profile: { ...profile, max_spend_usd: 1, prices: { enabled: true, input: 1 } },
+      }),
+    ))
+    for (const response of writes) assert.equal(response.status, 200)
+    assert.deepEqual(Object.keys((await setup()).profiles).sort(), [...names, 'lab'].sort())
+    const removals = await Promise.all(names.map((name) => post('agent-profile-remove', { name })))
+    for (const response of removals) assert.equal(response.status, 200)
+    assert.deepEqual(Object.keys((await setup()).profiles), ['lab'])
+
+    // The wizard's suggested workload fits even this smaller profile.
+    const smoke = await cli(env, 'preview-benchmark', {
+      target: { profile: 'lab' },
+      model: 'slow',
+      recipe: 'smoke',
+      settings: { max_output: 512 },
+    })
+    assert.equal(smoke.attempts, 1)
+
+    // Doctor verifies isolated loopback fixture and reports 1 profile.
+    const doctorRes = await post('agent-doctor', {})
+    assert.equal(doctorRes.status, 200)
+    const doctor = await doctorRes.json()
+    assert.equal(doctor.fixture, true)
+    assert.equal(doctor.profiles, 1)
+
+    // Launch a slow agent run and control it from Studio's agent-control API.
+    const { preview_id } = await cli(env, 'preview-benchmark', {
+      target: { profile: 'lab' },
+      model: 'slow',
+      settings: { requests: 2, levels: [1] },
+    })
+    const started = await cli(env, 'start-benchmark', { preview_id })
+    const workerOrigin = new URL(started.dashboard_url).origin
+    assert.equal((await fetch(workerOrigin + '/api/agent-setup')).status, 404)
+    assert.equal(
+      (
+        await fetch(workerOrigin + '/api/agent-profile', {
+          method: 'POST',
+          headers: { 'x-inferbench': '1', 'content-type': 'application/json' },
+          body: '{}',
+        })
+      ).status,
+      404,
+    )
+    const pauseRes = await post('agent-control', { id: started.id, action: 'pause' })
+    assert.equal(pauseRes.status, 200)
+    assert.equal((await cli(env, 'get-run', { id: started.id })).state, 'paused')
+    const stopRes = await post('agent-control', { id: started.id, action: 'stop' })
+    assert.equal(stopRes.status, 200)
+    const { call } = await client(t, env)
+    assert.equal((await finish(call, started.id)).state, 'stopped')
+
+    // Remove profile cleanly.
+    const removed = await (await post('agent-profile-remove', { name: 'lab' })).json()
+    assert.deepEqual(removed.profiles, {})
   },
 )

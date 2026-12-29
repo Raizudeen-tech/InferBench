@@ -197,7 +197,13 @@ fn insights(run: &Value, s: &Value, groups: &[Value]) -> Value {
         "{ok} of {total} measured requests returned visible text."
     )];
     let mut best = None;
-    if run["state"] != "completed" || ok != total || total == 0 {
+    if p["experiment"]["search"] == "automatic" {
+        if let Some(level) = run["experiment"]["capacity"][0]["concurrency"].as_u64() {
+            notes.push(format!("Concurrency {level} passed the search and confirmation for this workload. Validate with representative traffic before deployment."));
+        } else {
+            notes.push("No confirmed capacity. Check stop limits, errors and streaming token counts before repeating the test.".into());
+        }
+    } else if run["state"] != "completed" || ok != total || total == 0 {
         notes.push(
             "Inspect the run state, limits and issues before retrying or comparing capacity."
                 .into(),
