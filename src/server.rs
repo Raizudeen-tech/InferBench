@@ -277,9 +277,16 @@ async fn events(State(s): App, Query(c): Query<Cursor>) -> impl IntoResponse {
 }
 pub async fn serve(port: u16, data_dir: PathBuf, container: bool) -> anyhow::Result<()> {
     let state = engine::open(&data_dir, false)?;
-    let mut app = router(state);
     let bind = if container { "0.0.0.0" } else { "127.0.0.1" };
     let listener = tokio::net::TcpListener::bind((bind, port)).await?;
+    let mut app = router(state);
+    // Only a native Studio workspace may manage this machine's boot service.
+    if !container {
+        app = app.merge(
+            crate::gateway::service::router(listener.local_addr()?.port())
+                .layer(middleware::from_fn(guard)),
+        );
+    }
     if container {
         // Port publishing does not isolate the listener from other containers.
         // Protect every route, including assets and server-sent events.
@@ -317,7 +324,7 @@ pub async fn serve(port: u16, data_dir: PathBuf, container: bool) -> anyhow::Res
         "InferBench dashboard http://127.0.0.1:{}/",
         listener.local_addr()?.port()
     );
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())
 }
 pub fn router(state: Arc<Studio>) -> Router {

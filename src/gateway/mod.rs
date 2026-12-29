@@ -6,6 +6,7 @@ mod forward;
 mod limits;
 mod metrics;
 mod proxy;
+pub(crate) mod service;
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -39,6 +40,9 @@ pub struct Args {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Internal entry point for the OS-managed gateway.
+    #[command(hide = true)]
+    Managed,
     /// Run the inference API and a separate authenticated management API.
     Serve {
         #[arg(long, default_value_t = 8090)]
@@ -153,98 +157,22 @@ async fn local_only(req: axum::extract::Request, next: axum::middleware::Next) -
 }
 pub async fn run(args: Args) -> Result<()> {
     match args.command {
+        Command::Managed => {
+            let root = service::directory()?;
+            ensure!(
+                root.join("owner").is_file()
+                    && root.join("enabled").is_file()
+                    && root.join("state").is_dir(),
+                "Enable the background gateway in Studio first"
+            );
+            return serve(8090, 0, root.join("state"), true).await;
+        }
         Command::Serve {
             port,
             admin_port,
             data_dir,
         } => {
-            let admin = match std::env::var("INFERBENCH_GATEWAY_ADMIN") {
-                Ok(key) => key,
-                Err(_) if std::io::stderr().is_terminal() => {
-                    let key = random()?;
-                    eprintln!("Management token (shown once, keep private) {key}");
-                    key
-                }
-                _ => anyhow::bail!(
-                    "Set INFERBENCH_GATEWAY_ADMIN to a private random token of at least 32 characters"
-                ),
-            };
-            let viewer = std::env::var("INFERBENCH_GATEWAY_VIEWER").ok();
-            for key in std::iter::once(&admin).chain(viewer.iter()) {
-                ensure!(
-                    (32..=512).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic()),
-                    "Management tokens require 32 to 512 printable non-space ASCII characters"
-                );
-            }
-            ensure!(
-                viewer.as_ref() != Some(&admin),
-                "Use different administrator and viewer tokens"
-            );
-            let listener = TcpListener::bind(("127.0.0.1", port)).await?;
-            let control = TcpListener::bind(("127.0.0.1", admin_port)).await?;
-            let url = format!("http://{}/v1", listener.local_addr()?);
-            fs::create_dir_all(&data_dir)?;
-            let lock = fs::File::options()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(data_dir.join("gateway.lock"))?;
-            lock.try_lock()
-                .context("A coordinator already owns this gateway directory")?;
-            let db = Connection::open(data_dir.join("gateway.sqlite3"))?;
-            db.execute_batch(
-                "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=2000;",
-            )?;
-            admin::init(&db)?;
-            metrics::init(&db)?;
-            limits::init(&db)?;
-            let tx = db.unchecked_transaction()?;
-            limits::recover(&tx)?;
-            metrics::prune(&tx)?;
-            tx.commit()?;
-            let gateway = Arc::new(Gateway {
-                path: data_dir.join("gateway.sqlite3"),
-                telemetry: metrics::Telemetry::start(&data_dir.join("gateway.sqlite3"))?,
-                db: Mutex::new(db),
-                http: transport()?,
-                admin_hash: digest(&admin),
-                viewer_hash: viewer.map(|s| digest(&s)),
-                url: url.clone(),
-                inflight: AtomicU64::new(0),
-                slots: Arc::new(tokio::sync::Semaphore::new(256)),
-            });
-            let public = routes(get(proxy::models), post(proxy::infer))
-                .layer(axum::middleware::from_fn(local_only))
-                .with_state(gateway.clone());
-            let management = Router::new()
-                .route("/admin", post(admin::handle))
-                .layer(DefaultBodyLimit::max(MAX_ADMIN))
-                .layer(axum::middleware::from_fn(local_only))
-                .with_state(gateway.clone());
-            println!(
-                "InferBench gateway {url} admin http://{}/",
-                control.local_addr()?
-            );
-            let maintenance = async move {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(3600)).await;
-                    let g = gateway.clone();
-                    tokio::task::spawn_blocking(move || {
-                        if let Ok(db) = g.db.lock()
-                            && metrics::prune(&db).is_err()
-                        {
-                            eprintln!("Gateway retention cleanup failed")
-                        }
-                    })
-                    .await
-                    .ok();
-                }
-            };
-            tokio::select! {
-                r=axum::serve(listener,public)=>r?,
-                r=axum::serve(control,management)=>r?,
-                _=maintenance=>(),
-            }
+            return serve(port, admin_port, data_dir, false).await;
         }
         Command::Replica { port, coordinator } => {
             let base = base_url(&coordinator)?;
@@ -263,6 +191,114 @@ pub async fn run(args: Args) -> Result<()> {
             println!("InferBench gateway replica http://{addr}/v1");
             axum::serve(listener, app).await?;
         }
+    }
+    Ok(())
+}
+
+async fn serve(port: u16, admin_port: u16, data_dir: PathBuf, managed: bool) -> Result<()> {
+    let admin = match std::env::var("INFERBENCH_GATEWAY_ADMIN") {
+        _ if managed => random()?,
+        Ok(key) => key,
+        Err(_) if std::io::stderr().is_terminal() => {
+            let key = random()?;
+            eprintln!("Management token (shown once, keep private) {key}");
+            key
+        }
+        _ => anyhow::bail!(
+            "Set INFERBENCH_GATEWAY_ADMIN to a private random token of at least 32 characters"
+        ),
+    };
+    let viewer = if managed {
+        None
+    } else {
+        std::env::var("INFERBENCH_GATEWAY_VIEWER").ok()
+    };
+    for key in std::iter::once(&admin).chain(viewer.iter()) {
+        ensure!(
+            (32..=512).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic()),
+            "Management tokens require 32 to 512 printable non-space ASCII characters"
+        );
+    }
+    ensure!(
+        viewer.as_ref() != Some(&admin),
+        "Use different administrator and viewer tokens"
+    );
+    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+    let control = TcpListener::bind(("127.0.0.1", admin_port)).await?;
+    let url = format!("http://{}/v1", listener.local_addr()?);
+    fs::create_dir_all(&data_dir)?;
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(data_dir.join("gateway.lock"))?;
+    lock.try_lock()
+        .context("A coordinator already owns this gateway directory")?;
+    let db = Connection::open(data_dir.join("gateway.sqlite3"))?;
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=2000;",
+    )?;
+    admin::init(&db)?;
+    metrics::init(&db)?;
+    limits::init(&db)?;
+    {
+        let tx = db.unchecked_transaction()?;
+        limits::recover(&tx)?;
+        metrics::prune(&tx)?;
+        tx.commit()?;
+    }
+    let gateway = Arc::new(Gateway {
+        path: data_dir.join("gateway.sqlite3"),
+        telemetry: metrics::Telemetry::start(&data_dir.join("gateway.sqlite3"))?,
+        db: Mutex::new(db),
+        http: transport()?,
+        admin_hash: digest(&admin),
+        viewer_hash: viewer.map(|s| digest(&s)),
+        url: url.clone(),
+        inflight: AtomicU64::new(0),
+        slots: Arc::new(tokio::sync::Semaphore::new(256)),
+    });
+    let public = routes(get(proxy::models), post(proxy::infer))
+        .layer(axum::middleware::from_fn(local_only))
+        .with_state(gateway.clone());
+    let management = Router::new()
+        .route("/admin", post(admin::handle))
+        .layer(DefaultBodyLimit::max(MAX_ADMIN))
+        .layer(axum::middleware::from_fn(local_only))
+        .with_state(gateway.clone());
+    let _registration = if managed {
+        Some(service::publish(
+            &data_dir,
+            control.local_addr()?.port(),
+            &admin,
+        )?)
+    } else {
+        println!(
+            "InferBench gateway {url} admin http://{}/",
+            control.local_addr()?
+        );
+        None
+    };
+    drop(admin);
+    let maintenance = async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            let g = gateway.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Ok(db) = g.db.lock()
+                    && metrics::prune(&db).is_err()
+                {
+                    eprintln!("Gateway retention cleanup failed")
+                }
+            })
+            .await
+            .ok();
+        }
+    };
+    tokio::select! {
+        r=axum::serve(listener,public)=>r?,
+        r=axum::serve(control,management)=>r?,
+        _=maintenance=>(),
     }
     Ok(())
 }
@@ -309,6 +345,10 @@ pub(crate) async fn studio(Json(mut payload): Json<Value>) -> Response {
     let Some(token) = payload["admin"].take().as_str().map(str::to_owned) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    relay(port as u16, token, payload).await
+}
+
+async fn relay(port: u16, token: String, payload: Value) -> Response {
     let Ok(http) = transport() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
