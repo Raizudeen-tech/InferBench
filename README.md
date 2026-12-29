@@ -8,12 +8,12 @@ Benchmark an LLM you already serve. Check how long the first visible token takes
 
 Choose a compiled archive from the [release assets](https://github.com/Raizudeen-tech/InferBench/releases/latest). No Rust, Node.js, pnpm or Python installation is needed. You can explore the sample report without a model.
 
-| Computer | Download for v0.3.0 | After extracting |
+| Computer | Download for v0.3.1 | After extracting |
 | --- | --- | --- |
-| Windows x64 | [Windows ZIP](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.3.0/inferbench-0.3.0-windows-x64.zip) | Choose **Extract All**, then double-click **Start-InferBench.cmd** next to the executable. |
-| Mac with Apple silicon | [macOS arm64](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.3.0/inferbench-0.3.0-macos-arm64.tar.gz) | In the extracted folder run `./inferbench serve`. |
-| Mac with Intel processor | [macOS x64](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.3.0/inferbench-0.3.0-macos-x64.tar.gz) | In the extracted folder run `./inferbench serve`. |
-| Linux x64 | [Linux x64](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.3.0/inferbench-0.3.0-linux-x64.tar.gz) | In the extracted folder run `./inferbench serve`. |
+| Windows x64 | [Windows ZIP](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.3.1/inferbench-0.3.1-windows-x64.zip) | Choose **Extract All**, then double-click **Start-InferBench.cmd** next to the executable. |
+| Mac with Apple silicon | [macOS arm64](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.3.1/inferbench-0.3.1-macos-arm64.tar.gz) | In the extracted folder run `./inferbench serve`. |
+| Mac with Intel processor | [macOS x64](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.3.1/inferbench-0.3.1-macos-x64.tar.gz) | In the extracted folder run `./inferbench serve`. |
+| Linux x64 | [Linux x64](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.3.1/inferbench-0.3.1-linux-x64.tar.gz) | In the extracted folder run `./inferbench serve`. |
 
 The Windows launcher picks a free port and opens Studio. If you downloaded the whole repository on Windows x64, extract it and double-click the same launcher in the root. It verifies the bundled ZIP and refreshes the cached executable automatically.
 
@@ -66,16 +66,16 @@ Use **Export → Offline HTML** to share an interactive report, **JSON** to reop
 
 ## Run with Docker
 
-Download the [Linux x64 Docker image archive](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.3.0/inferbench-0.3.0-docker-linux-x64.tar.gz). With Docker running, use these commands from the download directory.
+Download the [Linux x64 Docker image archive](https://github.com/Raizudeen-tech/InferBench/releases/download/v0.3.1/inferbench-0.3.1-docker-linux-x64.tar.gz). With Docker running, use these commands from the download directory.
 
 ```sh
-docker load -i inferbench-0.3.0-docker-linux-x64.tar.gz
-docker run --rm -p 127.0.0.1:8080:8080 -v inferbench-history:/history inferbench:0.3.0
+docker load -i inferbench-0.3.1-docker-linux-x64.tar.gz
+docker run --rm -p 127.0.0.1:8080:8080 -v inferbench-history:/history inferbench:0.3.1
 ```
 
 Open [Studio](http://127.0.0.1:8080/) and sign in as `inferbench` with the random password printed at startup. Each restart creates a new password. Keep the logs private and publish only to loopback. The named volume keeps history between runs.
 
-Inside Docker, localhost points to the container. Use a reachable service address for your model. On Docker Desktop, try `host.docker.internal` for a server on the host. For local discovery, agent setup or Gateway on your own machine, use the native package. Developers can build the image from the checkout with `docker build -t inferbench:0.3.0 .`.
+Inside Docker, localhost points to the container. Use a reachable service address for your model. On Docker Desktop, try `host.docker.internal` for a server on the host. For local discovery, agent setup or Gateway on your own machine, use the native package. Developers can build the image from the checkout with `docker build -t inferbench:0.3.1 .`.
 
 ## Install a package
 

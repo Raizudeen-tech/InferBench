@@ -66,6 +66,10 @@ impl Telemetry {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Event {
+    // Admission and settlement share the ledger lock. Request latency also
+    // includes pre-admission work and cannot reconstruct permit overlap.
+    pub admitted_us: Option<i64>,
+    pub released_us: Option<i64>,
     pub arrival_ms: i64,
     pub text_pricing: bool,
     pub parent_id: Option<String>,
@@ -306,7 +310,8 @@ pub(super) fn preview(db: &Connection, v: &Value) -> Result<Value> {
     let mut stmt = db.prepare(
         "SELECT data FROM gw_events WHERE (?1!='route' OR route=?2) AND (?1!='client' OR client=?2)
         AND (?1!='user' OR json_extract(data,'$.user')=?2) AND route!='' AND client!=''
-        ORDER BY ts DESC, json_extract(data,'$.parent_id') IS NOT NULL DESC, rowid DESC LIMIT 1000",
+        ORDER BY ts DESC, json_extract(data,'$.admitted_us') DESC,
+        json_extract(data,'$.parent_id') IS NOT NULL DESC, rowid DESC LIMIT 1000",
     )?;
     let mut sample = stmt
         .query_map(params![scope, name], |r| r.get::<_, String>(0))?
@@ -316,9 +321,10 @@ pub(super) fn preview(db: &Connection, v: &Value) -> Result<Value> {
     let (mut rejected, mut warned) = (0, 0);
     for raw in &sample {
         let e: Event = serde_json::from_str(raw)?;
+        let start = e.admitted_us.unwrap_or(e.ts * 1000);
         while pending
             .first_key_value()
-            .is_some_and(|((end, _), _)| *end <= e.ts)
+            .is_some_and(|((end, _), _)| *end <= start)
         {
             let (_, entry) = pending.pop_first().unwrap();
             let tx = replay.transaction()?;
@@ -340,10 +346,36 @@ pub(super) fn preview(db: &Connection, v: &Value) -> Result<Value> {
             Ok(a) => {
                 warned += usize::from(!a.warnings.is_empty());
                 tx.commit()?;
-                pending.insert((e.ts + e.latency_ms as i64, e.id.clone()), e);
+                let end = e.released_us.unwrap_or(start + e.latency_ms as i64 * 1000);
+                pending.insert((end, e.id.clone()), e);
             }
             Err(_) => rejected += 1,
         }
     }
     Ok(json!({"evaluated":sample.len(),"rejected":rejected,"warned":warned}))
+}
+
+#[test]
+fn replay_distinguishes_submillisecond_overlap_from_sequential_calls() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    init(&db)?;
+    let add = |id: &str, start, end| {
+        record(&db, &Event {
+            id: id.into(),
+            route: "chat".into(),
+            client: "demo".into(),
+            ts: 1000,
+            admitted_us: Some(start),
+            released_us: Some(end),
+            latency_ms: 2, // Includes waiting to acquire the ledger lock.
+            ..Default::default()
+        })
+    };
+    let rule = json!({"scope":"client","name":"demo","limits":{"concurrency":1}});
+    add("first", 1_000_100, 1_000_400)?;
+    add("second", 1_000_450, 1_000_900)?;
+    assert_eq!(preview(&db, &rule)?["rejected"], 0);
+    add("overlap", 1_000_550, 1_000_650)?;
+    assert_eq!(preview(&db, &rule)?["rejected"], 1);
+    Ok(())
 }

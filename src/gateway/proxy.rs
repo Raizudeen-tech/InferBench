@@ -67,7 +67,14 @@ fn initial(protocol: &str, id: String) -> Event {
         ..Default::default()
     }
 }
-fn settle(g: &Gateway, e: &Event) -> Result<()> {
+fn ledger_time_us() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as i64
+}
+
+fn settle(g: &Gateway, e: &mut Event) -> Result<()> {
     let mut db = g.db.lock().map_err(|_| anyhow::anyhow!("db"))?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     limits::finish(
@@ -77,6 +84,7 @@ fn settle(g: &Gateway, e: &Event) -> Result<()> {
         e.cost_usd.map(|cost| (cost * 1e6).ceil() as u64),
     )?;
     tx.commit()?;
+    e.released_us = Some(ledger_time_us());
     Ok(())
 }
 fn reject(g: &Gateway, mut event: Event, code: u16, reason: &str, retry: Option<u64>) -> Response {
@@ -370,7 +378,9 @@ fn admit(
         .iter()
         .any(|(k, on)| *on && !l.observe.iter().any(|f| f == k))
     });
-    event.ts = now();
+    let admitted = ledger_time_us();
+    event.ts = admitted / 1000;
+    event.admitted_us = Some(admitted);
     match limits::admit_step(
         &tx,
         &event.id,

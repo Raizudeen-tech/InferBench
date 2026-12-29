@@ -1,5 +1,7 @@
 @echo off
 setlocal
+rem Use Windows PowerShell's built-in modules even when called from PowerShell 7.
+set "PSModulePath=%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules"
 pushd "%~dp0" || exit /b 1
 set "INFERBENCH_EXE=%CD%\inferbench.exe"
 if exist "%INFERBENCH_EXE%" goto launch
@@ -15,14 +17,17 @@ powershell.exe -NoProfile -NonInteractive -Command ^
   "$ErrorActionPreference = 'Stop';" ^
   "$archive = 'portable\inferbench-windows-x64.zip';" ^
   "$expected = ((Get-Content -LiteralPath ($archive + '.sha256') -Raw).Trim() -split '\s+')[0];" ^
-  "if ((Get-FileHash -LiteralPath $archive).Hash -ne $expected) { throw 'InferBench ZIP checksum mismatch' };" ^
+  "$sha = [Security.Cryptography.SHA256]::Create();" ^
+  "function Read-Digest($stream) { try { [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','') } finally { $stream.Dispose() } };" ^
+  "$path = (Resolve-Path -LiteralPath $archive).Path;" ^
+  "if ((Read-Digest ([IO.File]::OpenRead($path))) -ne $expected) { throw 'InferBench ZIP checksum mismatch' };" ^
   "Add-Type -AssemblyName System.IO.Compression.FileSystem;" ^
-  "$zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $archive).Path);" ^
+  "$zip = [IO.Compression.ZipFile]::OpenRead($path);" ^
   "try {" ^
   "  $entry = $zip.Entries | Where-Object Name -eq 'inferbench.exe';" ^
-  "  $stream = $entry.Open(); try { $hash = (Get-FileHash -InputStream $stream).Hash } finally { $stream.Dispose() };" ^
+  "  $hash = Read-Digest ($entry.Open());" ^
   "  $exe = $env:INFERBENCH_EXE;" ^
-  "  if (!(Test-Path -LiteralPath $exe) -or (Get-FileHash -LiteralPath $exe).Hash -ne $hash) {" ^
+  "  if (!(Test-Path -LiteralPath $exe) -or (Read-Digest ([IO.File]::OpenRead($exe))) -ne $hash) {" ^
   "    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $exe));" ^
   "    [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $exe, $true)" ^
   "  }" ^
@@ -36,7 +41,7 @@ if errorlevel 1 (
 
 :launch
 if exist "binary.sha256" (
-  powershell.exe -NoProfile -NonInteractive -Command "$ErrorActionPreference = 'Stop'; if ((Get-FileHash -LiteralPath $env:INFERBENCH_EXE).Hash -ne (Get-Content -Raw -LiteralPath 'binary.sha256').Trim()) { throw 'InferBench executable checksum mismatch' }"
+  powershell.exe -NoProfile -NonInteractive -Command "$ErrorActionPreference = 'Stop'; $sha = [Security.Cryptography.SHA256]::Create(); $hash = [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($env:INFERBENCH_EXE))).Replace('-',''); if ($hash -ne (Get-Content -Raw -LiteralPath 'binary.sha256').Trim()) { throw 'InferBench executable checksum mismatch' }"
   if errorlevel 1 goto failed
 )
 if /i "%~1"=="--check" (

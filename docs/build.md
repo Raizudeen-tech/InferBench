@@ -26,7 +26,7 @@ node --test tests/metrics.test.js tests/runner.test.js tests/studio.test.js test
 
 The Node integration tests use temporary data and loopback fixtures. They use the debug executable by default. Set `INFERBENCH_BIN` to test another binary. No model or external API is needed.
 
-For a release, build with `cargo build --release --locked --features portable-tls` and run `pwsh -File scripts/package.ps1`. This bundles SQLite and vendors OpenSSL on Linux. The workflow tests the four host builds and the Linux x64 Docker image, packages their binaries and installers into `target/packages`, and creates a draft GitHub Release on a matching version tag such as `v0.3.0`.
+For a release, build with `cargo build --release --locked --features portable-tls` and run `pwsh -File scripts/package.ps1`. This bundles SQLite and vendors OpenSSL on Linux. The workflow tests the four host builds and the Linux x64 Docker image, packages their binaries and installers into `target/packages`, and creates a draft GitHub Release on a matching version tag such as `v0.3.1`.
 
 ### Refresh the bundled Windows x64 package
 
